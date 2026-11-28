@@ -123,8 +123,7 @@ func toThrowing(_ source: Flow<Int>) -> ThrowingFlow<Int> {
 ### Limits of the operators
 
 - `Flow.flatMapLatest` takes a closure that returns a `Flow`. Put `catch` inside that closure, on
-  the inner `ThrowingFlow`. A `ThrowingFlow.flatMapLatest` over an upstream that stays open
-  never ends when an inner flow fails, so a `catch` after it never runs.
+  the inner `ThrowingFlow`.
 - `combineLatest` takes at most five other flows. There is no overload for an array.
 - A `ThrowingFlow` has no `buffer`, `keepingLatest`, `asSharedFlow`, `asStateFlow` or the
   `Flow`-only terminal operators above.
