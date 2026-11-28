@@ -68,7 +68,13 @@ extension ThrowingFlow {
                 group.addTask {
                     while true {
                         guard let deadline = await sm.waitForDeadline() else { return }
-                        try? await clock.sleep(until: deadline, tolerance: nil)
+                        // A cancelled sleep means the group is ending, so the
+                        // timer must not fire and hand the held value on.
+                        do {
+                            try await clock.sleep(until: deadline, tolerance: nil)
+                        } catch {
+                            return
+                        }
                         sm.clockFired()
                     }
                 }
@@ -78,12 +84,17 @@ extension ThrowingFlow {
                     }
                 }
                 group.addTask {
+                    // Runs on every exit, so the clock and output children are
+                    // never left parked on the state machine once this ends.
                     defer { sm.finished() }
                     try await self.collect { value in
                         await sm.elementArrived(value, clock: clock)
                     }
                 }
-                try await group.waitForAll()
+                // Rethrow the first child error at once. Leaving the scope by
+                // a throw cancels the other children: a pending timer sleep
+                // and an upstream that has not completed.
+                for try await _ in group {}
             }
         }
     }
