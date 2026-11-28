@@ -178,8 +178,10 @@
         @Steps {
             @Step {
                 Expose `locations` as a shared flow with `replay: 1`, so a new subscriber gets the
-                most recent location at once. Keep `locationUpdates()` for a caller that wants to see
-                the error. The shared flow ends quietly when the cold flow fails.
+                most recent location at once. Keep `locationUpdates()` for a caller that wants to
+                see the error. If the cold flow fails, `.catch` hides the error, but the shared
+                flow does not complete. Subscribers stay in `collect`, and the upstream does not
+                restart until every subscriber has left.
 
                 @Code(name: "LocationTracker.swift", file: 03-11-share.swift)
             }

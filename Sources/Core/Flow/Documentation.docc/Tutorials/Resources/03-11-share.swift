@@ -8,8 +8,10 @@ import Flow
 actor LocationTracker {
     private let managerFactory: @MainActor @Sendable () -> any LocationManaging
 
-    /// Shared location stream. Errors end it quietly. Use `locationUpdates()`
-    /// when a caller needs to see the error.
+    /// Shared location stream. `.catch` hides an upstream error, but this flow
+    /// does not complete, so subscribers stay in `collect` and the upstream
+    /// does not restart until they all leave. Use `locationUpdates()` when a
+    /// caller needs to see the error.
     nonisolated let locations: any SharedFlow<CLLocation>
 
     init(managerFactory: @MainActor @Sendable @escaping () -> any LocationManaging = { CLLocationManager() }) {
