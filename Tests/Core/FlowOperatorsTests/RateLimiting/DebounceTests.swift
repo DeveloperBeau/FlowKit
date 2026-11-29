@@ -7,7 +7,7 @@ import FlowTestSupport
 import FlowTestClock
 @testable import FlowOperators
 
-@Suite("debounce operator")
+@Suite("debounce operator", .timeLimit(.minutes(1)))
 struct DebounceTests {
     @Test("debounce suppresses rapid emissions and emits after silence")
     func suppressesRapidEmissions() async throws {
@@ -23,18 +23,21 @@ struct DebounceTests {
 
             // Wait for the debounce to subscribe before emitting; replay:0
             // drops anything sent before the subscription is live.
-            try await upstream.waitForSubscribers(1)
+            try #require(
+                await waitReturns { try await upstream.waitForSubscribers(1) },
+                "the debounce never subscribed to the upstream"
+            )
 
             // After each emit, wait until debounce has registered the value
             // before advancing, so the clock never outruns delivery.
             await upstream.emit("h")
-            try await probe.waitForValue { $0 == "h" }
+            try #require(await waitReturns { try await probe.waitForValue { $0 == "h" } }, "the debounce never took in h")
             await clock.advance(by: .milliseconds(100))
             await upstream.emit("he")
-            try await probe.waitForValue { $0 == "he" }
+            try #require(await waitReturns { try await probe.waitForValue { $0 == "he" } }, "the debounce never took in he")
             await clock.advance(by: .milliseconds(100))
             await upstream.emit("hel")
-            try await probe.waitForValue { $0 == "hel" }
+            try #require(await waitReturns { try await probe.waitForValue { $0 == "hel" } }, "the debounce never took in hel")
 
             // Not enough silence yet: debounce is parked on its window timer
             // holding "hel", so it cannot have emitted.
@@ -42,7 +45,7 @@ struct DebounceTests {
 
             // Advance past the debounce window
             await clock.advance(by: .milliseconds(300))
-            try await tester.expectValue("hel")
+            try #require(await waitReturns { try await tester.expectValue("hel") }, "hel never came out after the silence")
         }
     }
 
@@ -58,15 +61,18 @@ struct DebounceTests {
                     .debounce(for: .seconds(1), clock: clock)
             )
 
-            try await upstream.waitForSubscribers(1)
+            try #require(
+                await waitReturns { try await upstream.waitForSubscribers(1) },
+                "the debounce never subscribed to the upstream"
+            )
 
             await upstream.emit(42)
             // Wait until debounce has registered the value and its clock sleep
             // before advancing, instead of racing them with a real sleep.
-            try await probe.waitForValue { $0 == 42 }
+            try #require(await waitReturns { try await probe.waitForValue { $0 == 42 } }, "the debounce never took in 42")
             try #require(await clock.registersSleepers(1), "the sleepers never registered")
             await clock.advance(by: .seconds(1))
-            try await tester.expectValue(42)
+            try #require(await waitReturns { try await tester.expectValue(42) }, "42 never came out after the silence")
         }
     }
 
