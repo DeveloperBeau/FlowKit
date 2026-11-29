@@ -1,5 +1,4 @@
 import Testing
-import Dispatch
 import FlowCore
 import FlowHotStreams
 import FlowTesting
@@ -114,18 +113,6 @@ private struct SleepEndSignallingClock: Clock {
     }
 }
 
-/// Runs every job on one FIFO queue, so tasks that prefer it never run in
-/// parallel and run in the order they were made ready.
-@available(macOS 15.0, iOS 18.0, tvOS 18.0, watchOS 11.0, visionOS 2.0, *)
-private final class SerialTaskExecutor: TaskExecutor {
-    private let queue = DispatchQueue(label: "ThrowingFlowRateLimitingTests.SerialTaskExecutor")
-
-    func enqueue(_ job: consuming ExecutorJob) {
-        let job = UnownedJob(job)
-        queue.async { job.runSynchronously(on: self.asUnownedTaskExecutor()) }
-    }
-}
-
 @Suite("ThrowingFlow rate-limiting operators", .timeLimit(.minutes(1)))
 struct ThrowingFlowRateLimitingTests {
     // MARK: - debounce
@@ -145,13 +132,19 @@ struct ThrowingFlowRateLimitingTests {
                 }.tap(after: probe).debounce(for: .seconds(1), clock: clock)
             )
 
-            try await upstream.waitForSubscribers(1)
+            try #require(
+                await waitReturns { try await upstream.waitForSubscribers(1) },
+                "the debounce never subscribed to the upstream"
+            )
             await upstream.emit(42)
             // Wait until debounce has registered the value before advancing.
-            try await probe.waitForValue { $0 == 42 }
+            try #require(
+                await waitReturns { try await probe.waitForValue { $0 == 42 } },
+                "the debounce never took in 42"
+            )
             try #require(await clock.registersSleepers(1), "the sleepers never registered")
             await clock.advance(by: .seconds(1))
-            try await tester.expectValue(42)
+            try #require(await waitReturns { try await tester.expectValue(42) }, "42 never came out after the silence")
         }
     }
 
@@ -170,19 +163,22 @@ struct ThrowingFlowRateLimitingTests {
                 }.tap(after: probe).debounce(for: .milliseconds(100), clock: clock)
             )
 
-            try await upstream.waitForSubscribers(1)
+            try #require(
+                await waitReturns { try await upstream.waitForSubscribers(1) },
+                "the debounce never subscribed to the upstream"
+            )
 
             // 1 arrives at 0ms. Once its sleep is registered, the clock task
             // is held off waitForDeadline until the clock reaches 100ms.
             await upstream.emit(1)
-            try await probe.waitForValue { $0 == 1 }
+            try #require(await waitReturns { try await probe.waitForValue { $0 == 1 } }, "the debounce never took in 1")
             try #require(await clock.registersSleepers(1), "the timer for the first value never registered")
 
             // 2 arrives at 50ms while the clock task sleeps, so no clock
             // waiter is parked to take its deadline of 150ms.
             await clock.advance(by: .milliseconds(50))
             await upstream.emit(2)
-            try await probe.waitForValue { $0 == 2 }
+            try #require(await waitReturns { try await probe.waitForValue { $0 == 2 } }, "the debounce never took in 2")
 
             // Reaching the old deadline must not fire 2. The window restarts,
             // so the timer sleeps again on the deadline of 2.
@@ -196,7 +192,7 @@ struct ThrowingFlowRateLimitingTests {
             // wrongly fired at that deadline it would already be downstream
             // and would be the next value received, ahead of 3.
             await upstream.emit(3)
-            try await probe.waitForValue { $0 == 3 }
+            try #require(await waitReturns { try await probe.waitForValue { $0 == 3 } }, "the debounce never took in 3")
             try #require(await clock.registersSleepers(1), "the timer never registered for the newest value")
 
             // Step to the stale deadline of 2 (150ms). It must not fire 2
@@ -210,7 +206,7 @@ struct ThrowingFlowRateLimitingTests {
             // Reach the deadline of 3 (200ms). 3 is the only value that may
             // come out, and it must be the next one received.
             await clock.advance(by: .milliseconds(50))
-            try await tester.expectValue(3)
+            try #require(await waitReturns { try await tester.expectValue(3) }, "no value came out at the deadline of 3")
         }
     }
 
@@ -557,14 +553,20 @@ struct ThrowingFlowRateLimitingTests {
                 }.tap(after: probe).sample(every: .seconds(1), clock: clock)
             )
 
-            try await upstream.waitForSubscribers(1)
+            try #require(
+                await waitReturns { try await upstream.waitForSubscribers(1) },
+                "the sample never subscribed to the upstream"
+            )
             await upstream.emit(1)
             await upstream.emit(2)
             // Wait until sample has stored the burst before advancing.
-            try await probe.waitForValue { $0 == 2 }
+            try #require(
+                await waitReturns { try await probe.waitForValue { $0 == 2 } },
+                "the sample never stored the burst"
+            )
             try #require(await clock.registersSleepers(1), "the sleepers never registered")
             await clock.advance(by: .seconds(1))
-            try await tester.expectValue(2)
+            try #require(await waitReturns { try await tester.expectValue(2) }, "the sample never emitted at the interval")
         }
     }
 
