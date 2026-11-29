@@ -67,17 +67,6 @@ private func oneThenParkUntilReleased(_ value: Int, clock: TestClock, release: S
     }
 }
 
-/// Collects `flow` in its own task, recording every value, so the test can
-/// bound the join with `returns(safetyNet:)` instead of awaiting it.
-private func collectInTask(
-    _ flow: ThrowingFlow<Int>,
-    recording values: Mutex<[Int]>
-) -> Task<Void, any Error> {
-    Task {
-        try await flow.collect { value in values.withLock { $0.append(value) } }
-    }
-}
-
 /// Whether the debounce timer registers its sleep on `clock` within a
 /// wall-clock safety net, so a missing sleep fails by name.
 private func registersSleeper(on clock: TestClock) async -> Bool {
@@ -166,32 +155,50 @@ struct ThrowingFlowRateLimitingTests {
         }
     }
 
+    @available(macOS 15.0, iOS 18.0, tvOS 18.0, watchOS 11.0, visionOS 2.0, *)
     @Test("ThrowingFlow.debounce rethrows an upstream error with the timer pending")
     func debounceUpstreamErrorWithTimerPendingRethrows() async throws {
         let clock = TestClock()
         let emitted = Mutex<[Int]>([])
         // The 60s window is never advanced, so the timer is still pending
         // when the upstream throws.
-        let task = collectInTask(
-            oneThenFail(1, clock: clock).debounce(for: .seconds(60), clock: clock),
-            recording: emitted
-        )
-        defer { task.cancel() }
+        let flow = oneThenFail(1, clock: clock).debounce(for: .seconds(60), clock: clock)
+        // Run all debounce children on one FIFO queue so the output child is
+        // always parked and waiting before the upstream starts emitting and
+        // throws. Older runtimes do not retain a task's executor preference,
+        // so the test keeps the executor alive.
+        let executor = SerialTaskExecutor()
+        let task = Task(executorPreference: executor) {
+            try await flow.collect { value in emitted.withLock { $0.append(value) } }
+        }
+        defer {
+            task.cancel()
+            withExtendedLifetime(executor) {}
+        }
 
         try #require(await task.returns(safetyNet: .seconds(5)), "the upstream error was held by the pending timer")
         await #expect(throws: DebounceBoom()) { try await task.value }
         #expect(clock.sleeperCount == 0, "the pending timer must be cancelled")
     }
 
+    @available(macOS 15.0, iOS 18.0, tvOS 18.0, watchOS 11.0, visionOS 2.0, *)
     @Test("ThrowingFlow.debounce drops the held value on an upstream error")
     func debounceUpstreamErrorWithTimerPendingEmitsNothing() async throws {
         let clock = TestClock()
         let emitted = Mutex<[Int]>([])
-        let task = collectInTask(
-            oneThenFail(1, clock: clock).debounce(for: .seconds(60), clock: clock),
-            recording: emitted
-        )
-        defer { task.cancel() }
+        let flow = oneThenFail(1, clock: clock).debounce(for: .seconds(60), clock: clock)
+        // Run all debounce children on one FIFO queue so the output child is
+        // always parked and waiting before the upstream starts emitting and
+        // throws. Older runtimes do not retain a task's executor preference,
+        // so the test keeps the executor alive.
+        let executor = SerialTaskExecutor()
+        let task = Task(executorPreference: executor) {
+            try await flow.collect { value in emitted.withLock { $0.append(value) } }
+        }
+        defer {
+            task.cancel()
+            withExtendedLifetime(executor) {}
+        }
 
         try #require(await task.returns(safetyNet: .seconds(5)), "the upstream error was held by the pending timer")
         // Firing the old window now must not reach downstream either.
