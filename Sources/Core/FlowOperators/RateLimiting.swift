@@ -221,10 +221,11 @@ extension Flow {
                     await self.collect { value in
                         await state.receive(value)
                     }
-                    await state.flush()
+                    await state.finish()
                 }
                 group.addTask {
                     for await value in state.stream {
+                        guard !Task.isCancelled else { break }
                         await downstream.emit(value)
                     }
                 }
@@ -253,17 +254,18 @@ extension ThrowingFlow {
                             await state.receive(value)
                         }
                     } catch {
-                        await state.flush()
+                        await state.finish()
                         throw error
                     }
-                    await state.flush()
+                    await state.finish()
                 }
                 group.addTask {
                     for await value in state.stream {
+                        guard !Task.isCancelled else { break }
                         try await downstream.emit(value)
                     }
                 }
-                try await group.waitForAll()
+                for try await _ in group {}
             }
         }
     }
@@ -277,6 +279,7 @@ private actor ThrottleState<Element: Sendable> {
     private var latestValue: Element?
     private var windowOpen: Bool = true
     private var timerTask: Task<Void, Never>?
+    private var finished: Bool = false
 
     let (stream, continuation): (AsyncStream<Element>, AsyncStream<Element>.Continuation)
 
@@ -288,6 +291,7 @@ private actor ThrottleState<Element: Sendable> {
     }
 
     func receive(_ value: Element) {
+        guard !finished else { return }
         if windowOpen {
             // First value in the window. Emit via stream and start timer.
             windowOpen = false
@@ -307,7 +311,7 @@ private actor ThrottleState<Element: Sendable> {
     }
 
     private func windowExpired(into cap: AsyncStream<Element>.Continuation) {
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, !finished else { return }
         let valueToEmit = latest ? latestValue : firstValue
         firstValue = nil
         latestValue = nil
@@ -317,9 +321,15 @@ private actor ThrottleState<Element: Sendable> {
         }
     }
 
-    func flush() {
-        timerTask?.cancel()
+    func finish() async {
+        finished = true
+        firstValue = nil
+        latestValue = nil
+        let pendingTimer = timerTask
+        timerTask = nil
+        pendingTimer?.cancel()
         continuation.finish()
+        await pendingTimer?.value
     }
 }
 

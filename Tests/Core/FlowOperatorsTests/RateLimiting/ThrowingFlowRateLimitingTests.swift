@@ -151,3 +151,204 @@ struct ThrowingFlowRateLimitingTests {
         }
     }
 }
+
+@Suite("ThrowingFlow.throttle errors", .timeLimit(.minutes(1)))
+struct ThrowingFlowThrottleErrorTests {
+    private struct Boom: Error, Equatable {}
+
+    @available(macOS 15.0, iOS 18.0, tvOS 18.0, watchOS 11.0, visionOS 2.0, *)
+    @Test("a downstream error cancels the open upstream and the pending timer")
+    func downstreamErrorCancelsOpenUpstreamAndPendingTimer() async throws {
+        let clock = TestClock()
+        let recorded = Recorder<Int>()
+        let secondEmitted = Signal()
+        let upstreamCancelled = Signal()
+        let executor = SerialTaskExecutor()
+
+        let flow = ThrowingFlow<Int> { downstream in
+            defer { upstreamCancelled.fire() }
+            try await downstream.emit(1)
+            try await downstream.emit(2)
+            secondEmitted.fire()
+            await parkUntilCancelled()
+        }.throttle(for: .seconds(60), clock: clock)
+
+        let task = Task(executorPreference: executor) {
+            defer { withExtendedLifetime(executor) {} }
+            try await flow.collect { value in
+                recorded.record(value)
+                guard value == 1 else { return }
+                #expect(await secondEmitted.fires(safetyNet: .seconds(5)), "the second value was never emitted")
+                #expect(await clock.registersSleepers(1), "the window timer never registered")
+                throw Boom()
+            }
+        }
+
+        #expect(await task.returns(safetyNet: .seconds(5)), "collect did not return after the downstream error")
+        await #expect(throws: Boom.self) { try await task.value }
+        #expect(await upstreamCancelled.fires(safetyNet: .seconds(5)), "the open upstream was never cancelled")
+        #expect(clock.sleeperCount == 0, "the window timer is still pending")
+        #expect(recorded.elements == [1])
+
+        await clock.advance(by: .seconds(120))
+        #expect(recorded.elements == [1], "a value was emitted after the error")
+    }
+
+    @available(macOS 15.0, iOS 18.0, tvOS 18.0, watchOS 11.0, visionOS 2.0, *)
+    @Test("an upstream error cancels the open downstream and the pending timer")
+    func upstreamErrorCancelsOpenDownstreamAndPendingTimer() async throws {
+        let clock = TestClock()
+        let recorded = Recorder<Int>()
+        let downstreamEntered = Signal()
+        let downstreamCancelled = Signal()
+        let executor = SerialTaskExecutor()
+
+        let flow = ThrowingFlow<Int> { downstream in
+            try await downstream.emit(1)
+            #expect(await downstreamEntered.fires(safetyNet: .seconds(5)), "the downstream never received the first value")
+            try await downstream.emit(2)
+            #expect(await clock.registersSleepers(1), "the window timer never registered")
+            throw Boom()
+        }.throttle(for: .seconds(60), clock: clock)
+
+        let task = Task(executorPreference: executor) {
+            defer { withExtendedLifetime(executor) {} }
+            try await flow.collect { value in
+                recorded.record(value)
+                downstreamEntered.fire()
+                defer { downstreamCancelled.fire() }
+                await parkUntilCancelled()
+            }
+        }
+
+        #expect(await task.returns(safetyNet: .seconds(5)), "collect did not return after the upstream error")
+        await #expect(throws: Boom.self) { try await task.value }
+        #expect(await downstreamCancelled.fires(safetyNet: .seconds(5)), "the open downstream was never cancelled")
+        #expect(clock.sleeperCount == 0, "the window timer is still pending")
+        #expect(recorded.elements == [1])
+
+        await clock.advance(by: .seconds(120))
+        #expect(recorded.elements == [1], "a value was emitted after the error")
+    }
+
+    @available(macOS 15.0, iOS 18.0, tvOS 18.0, watchOS 11.0, visionOS 2.0, *)
+    @Test("an upstream error drops the held value and cancels the timer", arguments: [true, false])
+    func upstreamErrorDropsHeldValueAndCancelsTimer(latest: Bool) async throws {
+        let clock = TestClock()
+        let recorded = Recorder<Int>()
+        let firstReceived = Signal()
+        let executor = SerialTaskExecutor()
+
+        let flow = ThrowingFlow<Int> { downstream in
+            try await downstream.emit(1)
+            #expect(await firstReceived.fires(safetyNet: .seconds(5)), "the downstream never received the first value")
+            try await downstream.emit(2)
+            try await downstream.emit(3)
+            #expect(await clock.registersSleepers(1), "the window timer never registered")
+            throw Boom()
+        }.throttle(for: .seconds(60), latest: latest, clock: clock)
+
+        let task = Task(executorPreference: executor) {
+            defer { withExtendedLifetime(executor) {} }
+            try await flow.collect { value in
+                recorded.record(value)
+                if value == 1 { firstReceived.fire() }
+            }
+        }
+
+        #expect(await task.returns(safetyNet: .seconds(5)), "collect did not return after the upstream error")
+        await #expect(throws: Boom.self) { try await task.value }
+        #expect(clock.sleeperCount == 0, "the window timer is still pending")
+        #expect(recorded.elements == [1])
+
+        await clock.advance(by: .seconds(120))
+        #expect(recorded.elements == [1], "a held value was emitted after the error")
+    }
+
+    @available(macOS 15.0, iOS 18.0, tvOS 18.0, watchOS 11.0, visionOS 2.0, *)
+    @Test("an upstream error suppresses a buffered emission after cancel")
+    func upstreamErrorSuppressesBufferedEmissionAfterCancel() async throws {
+        let clock = TestClock()
+        let recorded = Recorder<Int>()
+        let downstreamParked = Signal()
+        let windowElapsed = Signal()
+        let secondEmitted = Signal()
+        let executor = SerialTaskExecutor()
+
+        let flow = ThrowingFlow<Int> { downstream in
+            // Emitted immediately; starts the 1s timer on the clock.
+            try await downstream.emit(1)
+            guard await downstreamParked.fires(safetyNet: .seconds(5)) else { return }
+            // Held in the window.
+            try await downstream.emit(2)
+            secondEmitted.fire()
+            guard await windowElapsed.fires(safetyNet: .seconds(5)) else { return }
+            // Buffers 3 into state.stream, and synchronises strictly after windowExpired has run.
+            try await downstream.emit(3)
+            throw Boom()
+        }.throttle(for: .seconds(1), clock: clock)
+
+        let task = Task(executorPreference: executor) {
+            defer { withExtendedLifetime(executor) {} }
+            try await flow.collect { value in
+                recorded.record(value)
+                if value == 1 {
+                    downstreamParked.fire()
+                    await parkUntilCancelled()
+                }
+            }
+        }
+
+        try #require(await downstreamParked.fires(safetyNet: .seconds(5)), "downstream never parked on the first value")
+        try #require(await clock.registersSleepers(1), "the window timer never registered")
+        try #require(await secondEmitted.fires(safetyNet: .seconds(5)), "upstream never emitted the held value")
+        await clock.advance(by: .seconds(1))
+        try #require(await clock.registersNoSleepers(), "the window timer did not fire")
+        windowElapsed.fire()
+
+        #expect(await task.returns(safetyNet: .seconds(5)), "collect did not return after the upstream error")
+        await #expect(throws: Boom.self) { try await task.value }
+        #expect(clock.sleeperCount == 0, "the window timer is still pending")
+        #expect(recorded.elements == [1], "a buffered value was emitted after the upstream error")
+    }
+
+    @available(macOS 15.0, iOS 18.0, tvOS 18.0, watchOS 11.0, visionOS 2.0, *)
+    @Test("external cancellation releases the pending timer")
+    func externalCancellationReleasesPendingTimer() async throws {
+        let clock = TestClock()
+        let recorded = Recorder<Int>()
+        let firstReceived = Signal()
+        let secondEmitted = Signal()
+        let upstreamCancelled = Signal()
+        let executor = SerialTaskExecutor()
+
+        let flow = ThrowingFlow<Int> { downstream in
+            defer { upstreamCancelled.fire() }
+            try await downstream.emit(1)
+            try await downstream.emit(2)
+            secondEmitted.fire()
+            await parkUntilCancelled()
+        }.throttle(for: .seconds(60), clock: clock)
+
+        let task = Task(executorPreference: executor) {
+            defer { withExtendedLifetime(executor) {} }
+            try await flow.collect { value in
+                recorded.record(value)
+                if value == 1 { firstReceived.fire() }
+            }
+        }
+
+        #expect(await firstReceived.fires(safetyNet: .seconds(5)), "the first value never arrived")
+        #expect(await secondEmitted.fires(safetyNet: .seconds(5)), "the second value was never emitted")
+        #expect(await clock.registersSleepers(1), "the window timer never registered")
+
+        task.cancel()
+        #expect(await task.returns(safetyNet: .seconds(5)), "collect did not return after the cancel")
+        if case .failure(let error) = await task.result {
+            #expect(error is CancellationError, "unexpected error after the cancel: \(error)")
+        }
+        #expect(await upstreamCancelled.fires(safetyNet: .seconds(5)), "the open upstream was never cancelled")
+        #expect(clock.sleeperCount == 0, "the window timer is still pending")
+        #expect(recorded.elements == [1])
+    }
+}
