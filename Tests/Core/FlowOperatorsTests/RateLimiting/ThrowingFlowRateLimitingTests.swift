@@ -10,11 +10,10 @@ private struct DebounceBoom: Error, Equatable {}
 
 /// Emits `value` until the debounce timer is sleeping on `clock`.
 ///
-/// debounce drops the deadline of a value that arrives before its clock task
-/// is parked waiting for one, so a single emit can leave no timer at all.
-/// Emitting the same value again replaces the held value and starts the timer
-/// once the clock task is parked. Each emit yields, so this ends as soon as
-/// the clock task runs.
+/// The clock task registers its sleep in its own turn, so the first emit can
+/// return before the sleep is on the clock. Emitting the same value again
+/// only replaces the held value with an equal one. Each emit yields, so this
+/// ends as soon as the clock task runs.
 private func emitUntilTimerPending(
     _ value: Int,
     to collector: ThrowingCollector<Int>,
@@ -113,6 +112,65 @@ struct ThrowingFlowRateLimitingTests {
             try #require(await clock.registersSleepers(1), "the sleepers never registered")
             await clock.advance(by: .seconds(1))
             try await tester.expectValue(42)
+        }
+    }
+
+    @Test("ThrowingFlow.debounce restarts the window from a value that arrives while the timer sleeps")
+    func debounceValueDuringSleepRestartsWindow() async throws {
+        let clock = TestClock()
+        let upstream = MutableSharedFlow<Int>(replay: 0)
+        let probe = FlowProbe<Int>()
+
+        try await ProbeScope.run { scope in
+            let tester = scope.probe(
+                ThrowingFlow<Int> { collector in
+                    for await value in upstream.asFlow().asAsyncStream() {
+                        try await collector.emit(value)
+                    }
+                }.tap(after: probe).debounce(for: .milliseconds(100), clock: clock)
+            )
+
+            try await upstream.waitForSubscribers(1)
+
+            // 1 arrives at 0ms. Once its sleep is registered, the clock task
+            // is held off waitForDeadline until the clock reaches 100ms.
+            await upstream.emit(1)
+            try await probe.waitForValue { $0 == 1 }
+            try #require(await clock.registersSleepers(1), "the timer for the first value never registered")
+
+            // 2 arrives at 50ms while the clock task sleeps, so no clock
+            // waiter is parked to take its deadline of 150ms.
+            await clock.advance(by: .milliseconds(50))
+            await upstream.emit(2)
+            try await probe.waitForValue { $0 == 2 }
+
+            // Reaching the old deadline must not fire 2. The window restarts,
+            // so the timer sleeps again on the deadline of 2.
+            await clock.advance(by: .milliseconds(50))
+            try #require(
+                await clock.registersSleepers(1),
+                "the timer fired at the old deadline instead of restarting for the newest value"
+            )
+
+            // 3 arrives at 100ms, just after the old deadline of 1. If 2 had
+            // wrongly fired at that deadline it would already be downstream
+            // and would be the next value received, ahead of 3.
+            await upstream.emit(3)
+            try await probe.waitForValue { $0 == 3 }
+            try #require(await clock.registersSleepers(1), "the timer never registered for the newest value")
+
+            // Step to the stale deadline of 2 (150ms). It must not fire 2
+            // either: 3 replaced it, so the timer sleeps again.
+            await clock.advance(by: .milliseconds(50))
+            try #require(
+                await clock.registersSleepers(1),
+                "the timer fired at the deadline of a replaced value"
+            )
+
+            // Reach the deadline of 3 (200ms). 3 is the only value that may
+            // come out, and it must be the next one received.
+            await clock.advance(by: .milliseconds(50))
+            try await tester.expectValue(3)
         }
     }
 
