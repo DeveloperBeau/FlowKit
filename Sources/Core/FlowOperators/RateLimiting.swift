@@ -68,7 +68,13 @@ extension ThrowingFlow {
                 group.addTask {
                     while true {
                         guard let deadline = await sm.waitForDeadline() else { return }
-                        try? await clock.sleep(until: deadline, tolerance: nil)
+                        // A cancelled sleep means the group is ending, so the
+                        // timer must not fire and hand the held value on.
+                        do {
+                            try await clock.sleep(until: deadline, tolerance: nil)
+                        } catch {
+                            return
+                        }
                         sm.clockFired()
                     }
                 }
@@ -78,12 +84,17 @@ extension ThrowingFlow {
                     }
                 }
                 group.addTask {
+                    // Runs on every exit, so the clock and output children are
+                    // never left parked on the state machine once this ends.
                     defer { sm.finished() }
                     try await self.collect { value in
                         await sm.elementArrived(value, clock: clock)
                     }
                 }
-                try await group.waitForAll()
+                // Rethrow the first child error at once. Leaving the scope by
+                // a throw cancels the other children: a pending timer sleep
+                // and an upstream that has not completed.
+                for try await _ in group {}
             }
         }
     }
@@ -105,6 +116,7 @@ where C.Instant: Sendable {
     private var pending: Element? = nil
     private var clockWaiter: CheckedContinuation<C.Instant?, Never>? = nil
     private var outputWaiter: CheckedContinuation<Element?, Never>? = nil
+    private var ready: Element? = nil
     private var done = false
 
     init(duration: Duration, clock: C) {
@@ -166,7 +178,8 @@ where C.Instant: Sendable {
         let (value, waiter): (Element?, CheckedContinuation<Element?, Never>?) = lock.withLock {
             guard let v = pending else { return (nil, nil) }
             pending = nil
-            let w = outputWaiter
+            // No output waiter is parked yet, so keep the value for the next waitForOutput.
+            guard let w = outputWaiter else { ready = v; return (nil, nil) }
             outputWaiter = nil
             return (v, w)
         }
@@ -178,13 +191,20 @@ where C.Instant: Sendable {
     /// Output task suspends here waiting for a value to emit.
     func waitForOutput() async -> Element? {
         let earlyResult: Element?? = lock.withLock {
-            if done || Task.isCancelled { return .some(nil) }
+            if Task.isCancelled { return .some(nil) }
+            if let value = ready { ready = nil; return .some(value) }
+            if done { return .some(nil) }
             return nil  // need to suspend
         }
         if let result = earlyResult { return result }
         return await withCheckedContinuation { cont in
             lock.withLock {
-                if done || Task.isCancelled {
+                if Task.isCancelled {
+                    cont.resume(returning: nil)
+                } else if let value = ready {
+                    ready = nil
+                    cont.resume(returning: value)
+                } else if done {
                     cont.resume(returning: nil)
                 } else {
                     outputWaiter = cont

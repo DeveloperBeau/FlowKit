@@ -1,4 +1,5 @@
 import Testing
+import Dispatch
 import FlowCore
 import FlowHotStreams
 import FlowTesting
@@ -6,7 +7,116 @@ import FlowTestSupport
 import FlowTestClock
 @testable import FlowOperators
 
-@Suite("ThrowingFlow rate-limiting operators")
+private struct DebounceBoom: Error, Equatable {}
+
+/// Emits `value` until the debounce timer is sleeping on `clock`.
+///
+/// debounce drops the deadline of a value that arrives before its clock task
+/// is parked waiting for one, so a single emit can leave no timer at all.
+/// Emitting the same value again replaces the held value and starts the timer
+/// once the clock task is parked. Each emit yields, so this ends as soon as
+/// the clock task runs.
+private func emitUntilTimerPending(
+    _ value: Int,
+    to collector: ThrowingCollector<Int>,
+    clock: TestClock
+) async throws {
+    try await collector.emit(value)
+    while clock.sleeperCount == 0 && !Task.isCancelled {
+        try await collector.emit(value)
+    }
+}
+
+/// Emits `value` with the timer pending, then fails.
+private func oneThenFail(_ value: Int, clock: TestClock) -> ThrowingFlow<Int> {
+    ThrowingFlow<Int> { collector in
+        try await emitUntilTimerPending(value, to: collector, clock: clock)
+        throw DebounceBoom()
+    }
+}
+
+/// Emits `value` with the timer pending, then never completes. Fires
+/// `doneEmitting` once its emit loop has returned, so a test can move the
+/// clock with no emit in flight, and fires `cancelled` once its collection
+/// is cancelled.
+private func oneThenPark(
+    _ value: Int,
+    clock: TestClock,
+    doneEmitting: Signal,
+    cancelled: Signal
+) -> ThrowingFlow<Int> {
+    ThrowingFlow<Int> { collector in
+        try await emitUntilTimerPending(value, to: collector, clock: clock)
+        doneEmitting.fire()
+        await parkUntilCancelled()
+        if Task.isCancelled { cancelled.fire() }
+    }
+}
+
+/// Emits `value` with the timer pending, then parks. Once cancelled it holds
+/// until `release` fires and then returns without throwing, so the test
+/// decides when the upstream ends relative to the cancelled debounce timer.
+///
+/// `Signal.wait()` returns at once in a cancelled task, so the hold waits in
+/// an unstructured task that does not inherit the cancellation.
+private func oneThenParkUntilReleased(_ value: Int, clock: TestClock, release: Signal) -> ThrowingFlow<Int> {
+    ThrowingFlow<Int> { collector in
+        try await emitUntilTimerPending(value, to: collector, clock: clock)
+        await parkUntilCancelled()
+        await Task { await release.wait() }.value
+    }
+}
+
+/// Whether the debounce timer registers its sleep on `clock` within a
+/// wall-clock safety net, so a missing sleep fails by name.
+private func registersSleeper(on clock: TestClock) async -> Bool {
+    (try? await withThrowingTimeout(.seconds(5)) {
+        try await clock.waitForSleepers(1)
+        return true
+    }) ?? false
+}
+
+/// Whether every sleep on `clock` is torn down within a wall-clock safety
+/// net, so a timer that never leaves the clock fails by name.
+private func clearsSleepers(on clock: TestClock) async -> Bool {
+    (try? await withThrowingTimeout(.seconds(5)) {
+        try await clock.waitForNoSleepers()
+        return true
+    }) ?? false
+}
+
+/// A `TestClock` that fires `sleepEnded` from inside `sleep`, once the base
+/// sleep has returned or thrown, so a test knows the sleeping task is running
+/// again and is about to act on the outcome.
+private struct SleepEndSignallingClock: Clock {
+    typealias Duration = Swift.Duration
+    typealias Instant = TestClock.Instant
+
+    let base: TestClock
+    let sleepEnded: Signal
+
+    var now: Instant { base.now }
+    var minimumResolution: Duration { base.minimumResolution }
+
+    func sleep(until deadline: Instant, tolerance: Duration?) async throws {
+        defer { sleepEnded.fire() }
+        try await base.sleep(until: deadline, tolerance: tolerance)
+    }
+}
+
+/// Runs every job on one FIFO queue, so tasks that prefer it never run in
+/// parallel and run in the order they were made ready.
+@available(macOS 15.0, iOS 18.0, tvOS 18.0, watchOS 11.0, visionOS 2.0, *)
+private final class SerialTaskExecutor: TaskExecutor {
+    private let queue = DispatchQueue(label: "ThrowingFlowRateLimitingTests.SerialTaskExecutor")
+
+    func enqueue(_ job: consuming ExecutorJob) {
+        let job = UnownedJob(job)
+        queue.async { job.runSynchronously(on: self.asUnownedTaskExecutor()) }
+    }
+}
+
+@Suite("ThrowingFlow rate-limiting operators", .timeLimit(.minutes(1)))
 struct ThrowingFlowRateLimitingTests {
     // MARK: - debounce
 
@@ -43,6 +153,272 @@ struct ThrowingFlowRateLimitingTests {
         try await flow.debounce(for: .seconds(1), clock: clock).probing { tester in
             try await tester.expectError(DebounceError())
         }
+    }
+
+    @available(macOS 15.0, iOS 18.0, tvOS 18.0, watchOS 11.0, visionOS 2.0, *)
+    @Test("ThrowingFlow.debounce rethrows an upstream error with the timer pending")
+    func debounceUpstreamErrorWithTimerPendingRethrows() async throws {
+        let clock = TestClock()
+        let emitted = Mutex<[Int]>([])
+        // The 60s window is never advanced, so the timer is still pending
+        // when the upstream throws.
+        let flow = oneThenFail(1, clock: clock).debounce(for: .seconds(60), clock: clock)
+        // Run all debounce children on one FIFO queue so the output child is
+        // always parked and waiting before the upstream starts emitting and
+        // throws. Older runtimes do not retain a task's executor preference,
+        // so the test keeps the executor alive.
+        let executor = SerialTaskExecutor()
+        let task = Task(executorPreference: executor) {
+            try await flow.collect { value in emitted.withLock { $0.append(value) } }
+        }
+        defer {
+            task.cancel()
+            withExtendedLifetime(executor) {}
+        }
+
+        try #require(await task.returns(safetyNet: .seconds(5)), "the upstream error was held by the pending timer")
+        await #expect(throws: DebounceBoom()) { try await task.value }
+        #expect(clock.sleeperCount == 0, "the pending timer must be cancelled")
+    }
+
+    @available(macOS 15.0, iOS 18.0, tvOS 18.0, watchOS 11.0, visionOS 2.0, *)
+    @Test("ThrowingFlow.debounce drops the held value on an upstream error")
+    func debounceUpstreamErrorWithTimerPendingEmitsNothing() async throws {
+        let clock = TestClock()
+        let emitted = Mutex<[Int]>([])
+        let flow = oneThenFail(1, clock: clock).debounce(for: .seconds(60), clock: clock)
+        // Run all debounce children on one FIFO queue so the output child is
+        // always parked and waiting before the upstream starts emitting and
+        // throws. Older runtimes do not retain a task's executor preference,
+        // so the test keeps the executor alive.
+        let executor = SerialTaskExecutor()
+        let task = Task(executorPreference: executor) {
+            try await flow.collect { value in emitted.withLock { $0.append(value) } }
+        }
+        defer {
+            task.cancel()
+            withExtendedLifetime(executor) {}
+        }
+
+        try #require(await task.returns(safetyNet: .seconds(5)), "the upstream error was held by the pending timer")
+        // Firing the old window now must not reach downstream either.
+        await clock.advance(by: .seconds(60))
+        #expect(emitted.withLock { $0 }.isEmpty, "the held value must not be flushed after an upstream error")
+    }
+
+    @Test("ThrowingFlow.debounce rethrows a downstream error while the upstream stays open")
+    func debounceDownstreamErrorWithOpenUpstreamRethrows() async throws {
+        let clock = TestClock()
+        let doneEmitting = Signal()
+        let upstreamCancelled = Signal()
+        let task = Task {
+            try await oneThenPark(1, clock: clock, doneEmitting: doneEmitting, cancelled: upstreamCancelled)
+                .debounce(for: .seconds(1), clock: clock)
+                .collect { _ in throw DebounceBoom() }
+        }
+        defer { task.cancel() }
+
+        // Wait for the emit loop to return, so no late emit of 1 arms a
+        // second timer after the clock moves.
+        try #require(await doneEmitting.fires(safetyNet: .seconds(5)), "the upstream never finished emitting 1")
+        try #require(await registersSleeper(on: clock), "the debounce timer never started")
+        await clock.advance(by: .seconds(1))
+        try #require(await task.returns(safetyNet: .seconds(5)), "the downstream error was held by the open upstream")
+        await #expect(throws: DebounceBoom()) { try await task.value }
+    }
+
+    @Test("ThrowingFlow.debounce cancels the open upstream on a downstream error")
+    func debounceDownstreamErrorCancelsOpenUpstream() async throws {
+        let clock = TestClock()
+        let doneEmitting = Signal()
+        let upstreamCancelled = Signal()
+        let task = Task {
+            try await oneThenPark(1, clock: clock, doneEmitting: doneEmitting, cancelled: upstreamCancelled)
+                .debounce(for: .seconds(1), clock: clock)
+                .collect { _ in throw DebounceBoom() }
+        }
+        defer { task.cancel() }
+
+        // Wait for the emit loop to return, so no late emit of 1 arms a
+        // second timer after the clock moves.
+        try #require(await doneEmitting.fires(safetyNet: .seconds(5)), "the upstream never finished emitting 1")
+        try #require(await registersSleeper(on: clock), "the debounce timer never started")
+        await clock.advance(by: .seconds(1))
+        try #require(await upstreamCancelled.fires(safetyNet: .seconds(5)), "the open upstream was never cancelled")
+        try #require(await task.returns(safetyNet: .seconds(5)), "the collection never ended")
+    }
+
+    @available(macOS 15.0, iOS 18.0, tvOS 18.0, watchOS 11.0, visionOS 2.0, *)
+    @Test("ThrowingFlow.debounce emits nothing when the collector is cancelled with the timer pending")
+    func debounceCollectorCancelledWithTimerPendingEmitsNothing() async throws {
+        let clock = TestClock()
+        let sleepEnded = Signal()
+        let emitted = Mutex<[Int]>([])
+        let release = Signal()
+        let flow = oneThenParkUntilReleased(1, clock: clock, release: release)
+            .debounce(for: .seconds(1), clock: SleepEndSignallingClock(base: clock, sleepEnded: sleepEnded))
+        // All debounce children share one FIFO queue: the output child parks
+        // in waitForOutput before the upstream first emits, and no child runs
+        // while another is mid-turn. Older runtimes do not retain a task's
+        // executor preference, so the test keeps the executor alive.
+        let executor = SerialTaskExecutor()
+        let task = Task(executorPreference: executor) {
+            try await flow.collect { value in emitted.withLock { $0.append(value) } }
+        }
+        defer {
+            release.fire()
+            task.cancel()
+            withExtendedLifetime(executor) {}
+        }
+
+        try #require(await registersSleeper(on: clock), "the debounce timer never started")
+        // The cancelled timer must not fire and hand the held value on while
+        // the upstream is still open. A timer that does so hands it to the
+        // parked output waiter, but only if that happens before the upstream
+        // ends: finished() would resume the waiter with nil first and leave
+        // the value unread. A sleep leaving the clock does not mean its task
+        // has run yet, so the upstream is held until sleepEnded fires from
+        // inside the timer task. That task's turn, including any clockFired
+        // straight after the sleep, then ends before the released upstream
+        // can run on the shared queue.
+        task.cancel()
+        try #require(await sleepEnded.fires(safetyNet: .seconds(5)), "the cancelled debounce timer never woke from its sleep")
+        try #require(await clearsSleepers(on: clock), "the cancelled debounce timer never left the clock")
+        await clock.advance(by: .seconds(2))
+        release.fire()
+        try #require(await task.returns(safetyNet: .seconds(5)), "the cancelled collection never ended")
+        #expect(emitted.withLock { $0 }.isEmpty, "a cancelled collection must not emit the held value")
+    }
+
+    @Test("ThrowingFlow.debounce emits a value whose timer fires while the previous value is still being emitted")
+    func debounceTimerFiresWhileEmittingKeepsValue() async throws {
+        let clock = TestClock()
+        let emitted = Mutex<[Int]>([])
+        let receivedOne = Signal()
+        let releaseCollector = Signal()
+        let emitTwo = Signal()
+        let receivedTwo = Signal()
+        let doneEmittingOne = Signal()
+        let doneEmittingTwo = Signal()
+        let upstream = ThrowingFlow<Int> { collector in
+            try await emitUntilTimerPending(1, to: collector, clock: clock)
+            doneEmittingOne.fire()
+            await emitTwo.wait()
+            try await emitUntilTimerPending(2, to: collector, clock: clock)
+            doneEmittingTwo.fire()
+            await parkUntilCancelled()
+        }
+        let task = Task {
+            try await upstream.debounce(for: .seconds(1), clock: clock).collect { value in
+                emitted.withLock { $0.append(value) }
+                if value == 1 {
+                    // Hold the output child inside downstream.emit, so it is
+                    // not parked in waitForOutput when the next timer fires.
+                    receivedOne.fire()
+                    await releaseCollector.wait()
+                } else if value == 2 {
+                    receivedTwo.fire()
+                }
+            }
+        }
+        defer {
+            releaseCollector.fire()
+            emitTwo.fire()
+            task.cancel()
+        }
+
+        // Each advance waits for the emit loop to return first. A re-emit
+        // still in flight when the clock moves can arm a second timer for
+        // the old value, and the next advance would fire that one instead.
+        try #require(await doneEmittingOne.fires(safetyNet: .seconds(5)), "the upstream never finished emitting 1")
+        try #require(await registersSleeper(on: clock), "the debounce timer for 1 never started")
+        await clock.advance(by: .seconds(1))
+        try #require(await receivedOne.fires(safetyNet: .seconds(5)), "1 never reached the collector")
+
+        // The collector is still blocked on 1. Start the timer for 2 and fire
+        // it, so clockFired runs with no output waiter parked.
+        emitTwo.fire()
+        try #require(await doneEmittingTwo.fires(safetyNet: .seconds(5)), "the upstream never finished emitting 2")
+        try #require(await registersSleeper(on: clock), "the debounce timer for 2 never started")
+        await clock.advance(by: .seconds(1))
+        for _ in 0..<10 { await Task.yield() }
+        #expect(emitted.withLock { $0 } == [1], "2 must not reach the collector while it is still emitting 1")
+
+        releaseCollector.fire()
+        try #require(await receivedTwo.fires(safetyNet: .seconds(5)), "the fired value was dropped while the output child was busy")
+
+        task.cancel()
+        try #require(await task.returns(safetyNet: .seconds(5)), "the cancelled collection never ended")
+        #expect(emitted.withLock { $0 } == [1, 2], "the collector must receive 1, then 2 exactly once")
+    }
+
+    @Test("ThrowingFlow.debounce drops a kept value when the collector is cancelled while emitting")
+    func debounceCollectorCancelledWhileEmittingDropsKeptValue() async throws {
+        // Proves waitForOutput checks cancellation before it hands on a kept
+        // ready value: 2 fires while the collector is still emitting 1, the
+        // collection is cancelled, and 2 must never reach the collector.
+        let clock = TestClock()
+        let emitted = Mutex<[Int]>([])
+        let receivedOne = Signal()
+        let releaseCollector = Signal()
+        let emitTwo = Signal()
+        let rearmTwo = Signal()
+        let doneEmittingOne = Signal()
+        let doneEmittingTwo = Signal()
+        let rearmedTwo = Signal()
+        let upstream = ThrowingFlow<Int> { collector in
+            try await emitUntilTimerPending(1, to: collector, clock: clock)
+            doneEmittingOne.fire()
+            await emitTwo.wait()
+            try await emitUntilTimerPending(2, to: collector, clock: clock)
+            doneEmittingTwo.fire()
+            await rearmTwo.wait()
+            try await emitUntilTimerPending(2, to: collector, clock: clock)
+            rearmedTwo.fire()
+            await parkUntilCancelled()
+        }
+        let task = Task {
+            try await upstream.debounce(for: .seconds(1), clock: clock).collect { value in
+                emitted.withLock { $0.append(value) }
+                if value == 1 {
+                    receivedOne.fire()
+                    // `Signal.wait()` returns at once in a cancelled task, so
+                    // the hold waits in an unstructured task. That keeps the
+                    // output child inside downstream.emit until the test
+                    // releases it, after the cancellation.
+                    await Task { await releaseCollector.wait() }.value
+                }
+            }
+        }
+        defer {
+            releaseCollector.fire()
+            emitTwo.fire()
+            rearmTwo.fire()
+            task.cancel()
+        }
+
+        try #require(await doneEmittingOne.fires(safetyNet: .seconds(5)), "the upstream never finished emitting 1")
+        try #require(await registersSleeper(on: clock), "the debounce timer for 1 never started")
+        await clock.advance(by: .seconds(1))
+        try #require(await receivedOne.fires(safetyNet: .seconds(5)), "1 never reached the collector")
+
+        // The collector is still blocked on 1. Start the timer for 2 and fire
+        // it, so clockFired keeps 2 in ready.
+        emitTwo.fire()
+        try #require(await doneEmittingTwo.fires(safetyNet: .seconds(5)), "the upstream never finished emitting 2")
+        try #require(await registersSleeper(on: clock), "the debounce timer for 2 never started")
+        await clock.advance(by: .seconds(1))
+
+        // The clock task only sleeps again after clockFired has returned, so
+        // a new timer proves 2 already sits in ready before the cancel.
+        rearmTwo.fire()
+        try #require(await rearmedTwo.fires(safetyNet: .seconds(5)), "the upstream never finished emitting 2 again")
+        try #require(await registersSleeper(on: clock), "the clock task never ran clockFired for 2")
+
+        task.cancel()
+        releaseCollector.fire()
+        try #require(await task.returns(safetyNet: .seconds(5)), "the cancelled collection never ended")
+        #expect(emitted.withLock { $0 } == [1], "a cancelled collection must not emit the kept value")
     }
 
     // MARK: - throttle
