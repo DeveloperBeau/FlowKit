@@ -139,11 +139,11 @@ extension Flow {
     /// Buffers upstream values without bound, so the upstream never waits for
     /// the collector. Equivalent to Kotlin's `buffer(Channel.UNLIMITED)`.
     ///
-    /// Use for bursty streams where every value must survive a slow consumer —
-    /// e.g. a reconnect burst of server push frames that all have to reach the
+    /// Use for bursty streams where every value must survive a slow consumer,
+    /// such as a reconnect burst of server push frames that all have to reach the
     /// database. Values are delivered in order; on upstream completion the
     /// remaining buffered values still drain before the flow completes.
-    /// Memory grows with the backlog — prefer `buffer(size:policy:)` when a
+    /// Memory grows with the backlog. Prefer `buffer(size:policy:)` when a
     /// bound exists.
     ///
     /// - Returns: A flow that never backpressures its upstream.
@@ -165,6 +165,45 @@ extension Flow {
     ///     .keepingLatest()
     /// ```
     public func keepingLatest() -> Flow<Element> {
+        buffer(size: 1, policy: .dropOldest)
+    }
+}
+
+// MARK: - ThrowingFlow buffering
+
+extension ThrowingFlow {
+    /// Buffers upstream values with the given size and overflow policy, rethrowing any upstream error after buffered values drain.
+    public func buffer(size: Int, policy: BufferOverflow) -> ThrowingFlow<Element> {
+        let capacity = max(1, size)
+        return ThrowingFlow<Element>.channelFlow(
+            bufferCapacity: capacity,
+            onBufferOverflow: policy
+        ) { scope in
+            try await self.collect { value in
+                switch policy {
+                case .suspend:
+                    _ = await scope.send(value)
+                case .dropOldest, .dropLatest:
+                    _ = scope.trySend(value)
+                }
+            }
+        }
+    }
+
+    /// Buffers upstream values without bound so the upstream never waits for the collector.
+    public func bufferUnbounded() -> ThrowingFlow<Element> {
+        ThrowingFlow<Element>.channelFlow(
+            bufferCapacity: 0,
+            onBufferOverflow: .dropOldest
+        ) { scope in
+            try await self.collect { value in
+                _ = scope.trySend(value)
+            }
+        }
+    }
+
+    /// Drops intermediate values when the collector cannot keep up, keeping only the most recent value.
+    public func keepingLatest() -> ThrowingFlow<Element> {
         buffer(size: 1, policy: .dropOldest)
     }
 }
