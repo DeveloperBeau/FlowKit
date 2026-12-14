@@ -248,3 +248,172 @@ struct CombineLatestWideArityTests {
         }
     }
 }
+
+private struct CombineArrayBoom: Error, Equatable {
+    let code: Int
+}
+
+private struct CombineArraySplitMix64: RandomNumberGenerator {
+    var state: UInt64
+
+    mutating func next() -> UInt64 {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var mixed = state
+        mixed = (mixed ^ (mixed >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        mixed = (mixed ^ (mixed >> 27)) &* 0x94D0_49BB_1331_11EB
+        return mixed ^ (mixed >> 31)
+    }
+}
+
+@Suite("combineLatest array overload", .timeLimit(.minutes(1)))
+struct CombineLatestArrayTests {
+    @Test("Flow.combineLatest([]) completes immediately without emitting")
+    func emptyArrayCompletes() async {
+        let result = await Flow<[Int]>.combineLatest([]).toArray()
+        #expect(result.isEmpty)
+    }
+
+    @Test("Flow.combineLatest combines more than six flows in index order")
+    func combinesEightFlowsInOrder() async throws {
+        let sources = (0..<8).map { _ in MutableSharedFlow<Int>(replay: 0) }
+        let combined: Flow<[Int]> = Flow.combineLatest(sources.map { $0.asFlow() })
+
+        try await ProbeScope.run { scope in
+            let tester = scope.probe(combined)
+            for source in sources {
+                try #require(
+                    await waitReturns { try await source.waitForSubscribers(1) },
+                    "source never subscribed"
+                )
+            }
+
+            // First seven emit: still waiting on the eighth.
+            for idx in 0..<7 {
+                await sources[idx].emit(idx + 1)
+            }
+            await sources[7].emit(8)
+            try #require(
+                await waitReturns { try await tester.expectValue([1, 2, 3, 4, 5, 6, 7, 8]) },
+                "initial combined array never arrived"
+            )
+
+            // Updating one slot re-emits with latest values of all eight.
+            await sources[3].emit(40)
+            try #require(
+                await waitReturns { try await tester.expectValue([1, 2, 3, 40, 5, 6, 7, 8]) },
+                "updated combined array never arrived"
+            )
+        }
+    }
+
+    @Test("Flow.combineLatest with transform maps each latest snapshot")
+    func flowArrayTransform() async {
+        let flows = (1...7).map { Flow(of: $0) }
+        let sums = await Flow.combineLatest(flows) { values in
+            values.reduce(0, +)
+        }.toArray()
+        #expect(sums == [28])
+    }
+
+    @Test("Flow.combineLatest cancels open siblings when one input completes empty")
+    func emptyInputCancelsOpenSiblings() async throws {
+        let openCancelled = Signal()
+        let openFlow = Flow<Int> { _ in
+            await parkUntilCancelled()
+            if Task.isCancelled { openCancelled.fire() }
+        }
+        let combined = Flow.combineLatest([Flow<Int>.empty, openFlow])
+        let task = Task { await combined.toArray() }
+        defer { task.cancel() }
+
+        try #require(await task.returns(safetyNet: .seconds(5)), "combineLatest hung when an input completed empty")
+        #expect(await task.value.isEmpty)
+        try #require(await openCancelled.fires(safetyNet: .seconds(5)), "open sibling was never cancelled")
+    }
+
+    @Test("ThrowingFlow.combineLatest([]) completes without error")
+    func throwingEmptyArrayCompletes() async throws {
+        let received = Recorder<[Int]>()
+        try await ThrowingFlow<[Int]>.combineLatest([]).collect { received.record($0) }
+        #expect(received.elements.isEmpty)
+    }
+
+    @Test("ThrowingFlow.combineLatest combines seven flows and applies transform")
+    func throwingSevenFlowsWithTransform() async throws {
+        let flows = (1...7).map { ThrowingFlow(of: $0) }
+        let received = Recorder<Int>()
+        try await ThrowingFlow.combineLatest(flows) { values in
+            values.reduce(0, +)
+        }.collect { received.record($0) }
+        #expect(received.elements == [28])
+    }
+
+    @Test("ThrowingFlow.combineLatest rethrows input error immediately and cancels open siblings")
+    func throwingInputErrorCancelsOpenSibling() async throws {
+        let openCancelled = Signal()
+        let openFlow = ThrowingFlow<Int> { _ in
+            await parkUntilCancelled()
+            if Task.isCancelled { openCancelled.fire() }
+        }
+        let failingFlow = ThrowingFlow<Int> { _ in
+            throw CombineArrayBoom(code: 1)
+        }
+        let task = Task {
+            try await ThrowingFlow.combineLatest([openFlow, failingFlow]).collect { _ in }
+        }
+        defer { task.cancel() }
+
+        try #require(await task.returns(safetyNet: .seconds(5)), "input error was held by open sibling")
+        await #expect(throws: CombineArrayBoom(code: 1)) { try await task.value }
+        try #require(await openCancelled.fires(safetyNet: .seconds(5)), "open sibling was never cancelled")
+    }
+
+    @Test("ThrowingFlow.combineLatest rethrows downstream error immediately and cancels open inputs")
+    func throwingDownstreamErrorCancelsInputs() async throws {
+        let cancelled = Signal()
+        let openFlow = ThrowingFlow<Int> { collector in
+            try await collector.emit(1)
+            await parkUntilCancelled()
+            if Task.isCancelled { cancelled.fire() }
+        }
+        let task = Task {
+            try await ThrowingFlow.combineLatest([openFlow, ThrowingFlow(of: 2)]).collect { _ in
+                throw CombineArrayBoom(code: 2)
+            }
+        }
+        defer { task.cancel() }
+
+        try #require(await task.returns(safetyNet: .seconds(5)), "downstream error was held by open input")
+        await #expect(throws: CombineArrayBoom(code: 2)) { try await task.value }
+        try #require(await cancelled.fires(safetyNet: .seconds(5)), "open input was never cancelled")
+    }
+
+    @Test("Seeded fuzz: combineLatest array produces snapshots matching input count and final values")
+    func seededFuzzArrayCombine() async throws {
+        let seed: UInt64 = 20_261_217
+        print("CombineLatestArrayTests fuzz seed: \(seed)")
+        var rng = CombineArraySplitMix64(state: seed)
+
+        for round in 0..<60 {
+            let flowCount = Int.random(in: 1...10, using: &rng)
+            var sequences: [[Int]] = []
+            for _ in 0..<flowCount {
+                let len = Int.random(in: 1...5, using: &rng)
+                var seq: [Int] = []
+                for step in 0..<len {
+                    seq.append(step * 10 + Int.random(in: 0...9, using: &rng))
+                }
+                sequences.append(seq)
+            }
+
+            let flows = sequences.map { seq in Flow(seq) }
+            let snapshots = await Flow.combineLatest(flows).toArray()
+            #expect(!snapshots.isEmpty, "round \(round), seed \(seed)")
+            for snap in snapshots {
+                #expect(snap.count == flowCount, "wrong width round \(round), seed \(seed)")
+            }
+            let expectedFinal = sequences.compactMap(\.last)
+            #expect(snapshots.last == expectedFinal, "final snapshot mismatch round \(round), seed \(seed)")
+        }
+    }
+}

@@ -402,3 +402,135 @@ extension ThrowingFlow {
             .map { try await transform($0.0, $0.1, $0.2, $0.3, $0.4, $0.5) }
     }
 }
+
+// MARK: - combineLatest (array)
+
+extension Flow {
+    /// Combines an array of flows of any length, emitting an array of the latest values in index order once every flow has emitted.
+    public static func combineLatest<T: Sendable>(
+        _ flows: [Flow<T>]
+    ) -> Flow<[T]> where Element == [T] {
+        Flow<[T]> { downstream in
+            guard !flows.isEmpty else { return }
+            let (stream, continuation) = AsyncStream<[T]>.makeStream()
+            let state = CombineLatestArrayState<T>(count: flows.count, continuation: continuation)
+
+            await withTaskGroup(of: Bool.self) { group in
+                for (index, flow) in flows.enumerated() {
+                    group.addTask {
+                        await flow.collect { value in
+                            await state.update(index: index, value: value)
+                        }
+                        return await state.completed(index: index)
+                    }
+                }
+                group.addTask {
+                    for await snapshot in stream {
+                        await downstream.emit(snapshot)
+                        if Task.isCancelled { break }
+                    }
+                    return false
+                }
+                for await endedEmpty in group {
+                    if endedEmpty {
+                        group.cancelAll()
+                    }
+                }
+            }
+        }
+    }
+
+    /// Combines an array of flows of any length and applies `transform` to each latest snapshot.
+    public static func combineLatest<T: Sendable>(
+        _ flows: [Flow<T>],
+        _ transform: @escaping @Sendable ([T]) async -> Element
+    ) -> Flow<Element> {
+        Flow<[T]>.combineLatest(flows).map(transform)
+    }
+}
+
+extension ThrowingFlow {
+    /// Combines an array of throwing flows of any length, emitting an array of the latest values once every flow has emitted and rethrowing the first error.
+    public static func combineLatest<T: Sendable>(
+        _ flows: [ThrowingFlow<T>]
+    ) -> ThrowingFlow<[T]> where Element == [T] {
+        ThrowingFlow<[T]> { downstream in
+            guard !flows.isEmpty else { return }
+            let (stream, continuation) = AsyncStream<[T]>.makeStream()
+            let state = CombineLatestArrayState<T>(count: flows.count, continuation: continuation)
+
+            try await withThrowingTaskGroup(of: Bool.self) { group in
+                for (index, flow) in flows.enumerated() {
+                    group.addTask {
+                        var completedNormally = false
+                        defer {
+                            if !completedNormally {
+                                continuation.finish()
+                            }
+                        }
+                        try await flow.collect { value in
+                            try Task.checkCancellation()
+                            await state.update(index: index, value: value)
+                        }
+                        completedNormally = true
+                        return await state.completed(index: index)
+                    }
+                }
+                group.addTask {
+                    defer { continuation.finish() }
+                    for await snapshot in stream {
+                        try await downstream.emit(snapshot)
+                        if Task.isCancelled { break }
+                    }
+                    return false
+                }
+                for try await endedEmpty in group {
+                    if endedEmpty {
+                        group.cancelAll()
+                    }
+                }
+            }
+        }
+    }
+
+    /// Combines an array of throwing flows of any length and applies `transform` to each latest snapshot.
+    public static func combineLatest<T: Sendable>(
+        _ flows: [ThrowingFlow<T>],
+        _ transform: @escaping @Sendable ([T]) async throws -> Element
+    ) -> ThrowingFlow<Element> {
+        ThrowingFlow<[T]>.combineLatest(flows).map(transform)
+    }
+}
+
+private actor CombineLatestArrayState<T: Sendable> {
+    private var latest: [T?]
+    private var remaining: Int
+    private var populated = 0
+    private let continuation: AsyncStream<[T]>.Continuation
+
+    init(count: Int, continuation: AsyncStream<[T]>.Continuation) {
+        self.latest = Array(repeating: nil, count: count)
+        self.remaining = count
+        self.continuation = continuation
+    }
+
+    func update(index: Int, value: T) {
+        if latest[index] == nil {
+            populated += 1
+        }
+        latest[index] = value
+        if populated == latest.count {
+            let snapshot = latest.compactMap { $0 }
+            continuation.yield(snapshot)
+        }
+    }
+
+    func completed(index: Int) -> Bool {
+        remaining -= 1
+        if latest[index] == nil || remaining == 0 {
+            continuation.finish()
+            return latest[index] == nil
+        }
+        return false
+    }
+}
