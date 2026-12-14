@@ -4,6 +4,12 @@ import Foundation
 
 // MARK: - debounce
 
+private enum DebounceChild: Sendable {
+    case clock
+    case output
+    case upstream
+}
+
 extension Flow {
     /// Waits for `duration` of silence (no new upstream emissions) before
     /// emitting the most recent value. Resets the timer on each new value.
@@ -20,7 +26,7 @@ extension Flow {
     ) -> Flow<Element> {
         Flow<Element> { downstream in
             let sm = DebounceStateMachine<Element, _>(duration: duration, clock: clock)
-            await withTaskGroup(of: Void.self) { group in
+            await withTaskGroup(of: DebounceChild.self) { group in
                 // Clock task: preemptively suspends, waiting for a deadline.
                 // When elementArrived() is called, it SYNCHRONOUSLY resumes
                 // this task with the deadline computed at arrival time. This
@@ -28,8 +34,12 @@ extension Flow {
                 // even if the task runs after clock.advance() has been called.
                 group.addTask {
                     while true {
-                        guard let deadline = await sm.waitForDeadline() else { return }
-                        try? await clock.sleep(until: deadline, tolerance: nil)
+                        guard let deadline = await sm.waitForDeadline() else { return .clock }
+                        do {
+                            try await clock.sleep(until: deadline, tolerance: nil)
+                        } catch {
+                            return .clock
+                        }
                         sm.clockFired()
                         // Restart: wait for next deadline
                     }
@@ -40,6 +50,7 @@ extension Flow {
                     while let value = await sm.waitForOutput() {
                         await downstream.emit(value)
                     }
+                    return .output
                 }
 
                 // Upstream task: forwards values to state machine
@@ -47,10 +58,24 @@ extension Flow {
                     await self.collect { value in
                         await sm.elementArrived(value, clock: clock)
                     }
-                    sm.finished()
+                    sm.finished(flush: !Task.isCancelled)
+                    return .upstream
                 }
 
-                await group.waitForAll()
+                var upstreamDone = false
+                var outputDone = false
+                for await child in group {
+                    switch child {
+                    case .upstream: upstreamDone = true
+                    case .output: outputDone = true
+                    case .clock: break
+                    }
+                    if upstreamDone && outputDone {
+                        // Upstream completed and output drained any flushed value,
+                        // so cancel any pending timer sleep immediately.
+                        group.cancelAll()
+                    }
+                }
             }
         }
     }
@@ -64,16 +89,16 @@ extension ThrowingFlow {
     ) -> ThrowingFlow<Element> {
         ThrowingFlow<Element> { downstream in
             let sm = DebounceStateMachine<Element, _>(duration: duration, clock: clock)
-            try await withThrowingTaskGroup(of: Void.self) { group in
+            try await withThrowingTaskGroup(of: DebounceChild.self) { group in
                 group.addTask {
                     while true {
-                        guard let deadline = await sm.waitForDeadline() else { return }
+                        guard let deadline = await sm.waitForDeadline() else { return .clock }
                         // A cancelled sleep means the group is ending, so the
                         // timer must not fire and hand the held value on.
                         do {
                             try await clock.sleep(until: deadline, tolerance: nil)
                         } catch {
-                            return
+                            return .clock
                         }
                         sm.clockFired()
                     }
@@ -82,19 +107,39 @@ extension ThrowingFlow {
                     while let value = await sm.waitForOutput() {
                         try await downstream.emit(value)
                     }
+                    return .output
                 }
                 group.addTask {
                     // Runs on every exit, so the clock and output children are
                     // never left parked on the state machine once this ends.
-                    defer { sm.finished() }
+                    var completedNormally = false
+                    defer {
+                        if !completedNormally {
+                            sm.finished(flush: false)
+                        }
+                    }
                     try await self.collect { value in
                         await sm.elementArrived(value, clock: clock)
                     }
+                    completedNormally = true
+                    sm.finished(flush: !Task.isCancelled)
+                    return .upstream
                 }
                 // Rethrow the first child error at once. Leaving the scope by
                 // a throw cancels the other children: a pending timer sleep
                 // and an upstream that has not completed.
-                for try await _ in group {}
+                var upstreamDone = false
+                var outputDone = false
+                for try await child in group {
+                    switch child {
+                    case .upstream: upstreamDone = true
+                    case .output: outputDone = true
+                    case .clock: break
+                    }
+                    if upstreamDone && outputDone {
+                        group.cancelAll()
+                    }
+                }
             }
         }
     }
@@ -121,7 +166,7 @@ where C.Instant: Sendable {
     /// an older deadline, still gets its own timer.
     private var pendingDeadline: C.Instant? = nil
     private var outputWaiter: CheckedContinuation<Element?, Never>? = nil
-    private var ready: Element? = nil
+    private var ready: [Element] = []
     private var done = false
 
     init(duration: Duration, clock: C) {
@@ -151,16 +196,37 @@ where C.Instant: Sendable {
         await Task.yield()
     }
 
-    /// Called after upstream completes.
-    func finished() {
-        let (cw, ow): (CheckedContinuation<C.Instant?, Never>?, CheckedContinuation<Element?, Never>?) = lock.withLock {
+    /// Called after upstream completes or exits on error.
+    /// When `flush` is true, any held value is delivered downstream before
+    /// completion instead of being dropped.
+    func finished(flush: Bool) {
+        let (cw, ow, flushedValue): (
+            CheckedContinuation<C.Instant?, Never>?,
+            CheckedContinuation<Element?, Never>?,
+            Element?
+        ) = lock.withLock {
             done = true
-            let c = clockWaiter; let o = outputWaiter
-            clockWaiter = nil; outputWaiter = nil
-            return (c, o)
+            pendingDeadline = nil
+            let c = clockWaiter
+            clockWaiter = nil
+            let held = pending
+            pending = nil
+
+            if flush, let v = held {
+                if let o = outputWaiter {
+                    outputWaiter = nil
+                    return (c, o, v)
+                }
+                ready.append(v)
+                return (c, nil, nil)
+            }
+
+            let o = outputWaiter
+            outputWaiter = nil
+            return (c, o, nil)
         }
         cw?.resume(returning: nil)
-        ow?.resume(returning: nil)
+        ow?.resume(returning: flushedValue)
     }
 
     /// Clock task suspends here waiting for the next deadline. Returns a
@@ -187,15 +253,14 @@ where C.Instant: Sendable {
     }
 
     /// Called by the clock task after `clock.sleep` finishes.
-    /// Moves the pending value to the output waiter, unless a newer value
-    /// arrived during the sleep. That value restarted the window, so it waits
-    /// for its own stored deadline instead of firing early.
+    /// Moves the pending value to the output waiter, unless upstream already
+    /// finished or a newer value arrived during the sleep.
     func clockFired() {
         let (value, waiter): (Element?, CheckedContinuation<Element?, Never>?) = lock.withLock {
-            guard pendingDeadline == nil, let v = pending else { return (nil, nil) }
+            guard !done, pendingDeadline == nil, let v = pending else { return (nil, nil) }
             pending = nil
             // No output waiter is parked yet, so keep the value for the next waitForOutput.
-            guard let w = outputWaiter else { ready = v; return (nil, nil) }
+            guard let w = outputWaiter else { ready.append(v); return (nil, nil) }
             outputWaiter = nil
             return (v, w)
         }
@@ -208,7 +273,7 @@ where C.Instant: Sendable {
     func waitForOutput() async -> Element? {
         let earlyResult: Element?? = lock.withLock {
             if Task.isCancelled { return .some(nil) }
-            if let value = ready { ready = nil; return .some(value) }
+            if !ready.isEmpty { return .some(ready.removeFirst()) }
             if done { return .some(nil) }
             return nil  // need to suspend
         }
@@ -217,9 +282,8 @@ where C.Instant: Sendable {
             lock.withLock {
                 if Task.isCancelled {
                     cont.resume(returning: nil)
-                } else if let value = ready {
-                    ready = nil
-                    cont.resume(returning: value)
+                } else if !ready.isEmpty {
+                    cont.resume(returning: ready.removeFirst())
                 } else if done {
                     cont.resume(returning: nil)
                 } else {
