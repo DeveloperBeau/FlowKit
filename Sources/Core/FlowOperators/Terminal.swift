@@ -142,6 +142,17 @@ extension Flow {
     }
 }
 
+extension ThrowingFlow {
+    /// Collects all emitted values into an array and rethrows any upstream error.
+    public func toArray() async throws -> [Element] {
+        let result = Mutex<[Element]>([])
+        try await self.collect { value in
+            result.withLock { $0.append(value) }
+        }
+        return result.withLock { $0 }
+    }
+}
+
 // MARK: - reduce
 
 extension Flow {
@@ -159,6 +170,22 @@ extension Flow {
     }
 }
 
+extension ThrowingFlow {
+    /// Reduces all emitted values into a single result using `accumulator` and rethrows any error.
+    public func reduce<Result: Sendable>(
+        _ initialResult: Result,
+        _ accumulator: @escaping @Sendable (Result, Element) async throws -> Result
+    ) async throws -> Result {
+        let result = Mutex<Result>(initialResult)
+        try await self.collect { value in
+            let current = result.withLock { $0 }
+            let next = try await accumulator(current, value)
+            result.withLock { $0 = next }
+        }
+        return result.withLock { $0 }
+    }
+}
+
 // MARK: - exactlyOne
 
 extension Flow {
@@ -167,6 +194,24 @@ extension Flow {
     public func exactlyOne() async throws -> Element {
         let state = Mutex<(value: Element?, count: Int)>((nil, 0))
         await self.collect { value in
+            state.withLock {
+                $0.count += 1
+                if $0.count == 1 { $0.value = value }
+            }
+        }
+        let (value, count) = state.withLock { ($0.value, $0.count) }
+        guard count == 1, let result = value else {
+            throw ExactlyOneError(count: count)
+        }
+        return result
+    }
+}
+
+extension ThrowingFlow {
+    /// Returns the single emitted value, or throws `ExactlyOneError` or any upstream error.
+    public func exactlyOne() async throws -> Element {
+        let state = Mutex<(value: Element?, count: Int)>((nil, 0))
+        try await self.collect { value in
             state.withLock {
                 $0.count += 1
                 if $0.count == 1 { $0.value = value }
@@ -214,6 +259,19 @@ extension Flow {
     }
 }
 
+extension ThrowingFlow {
+    /// Collects this throwing flow, cancelling any previous `action` when a new value arrives and rethrowing errors from upstream or the active action.
+    public func collectLatest(
+        _ action: @escaping @Sendable (Element) async throws -> Void
+    ) async throws {
+        try await flatMapLatest { value in
+            ThrowingFlow<Never> { _ in
+                try await action(value)
+            }
+        }.collect { _ in }
+    }
+}
+
 // MARK: - last
 
 extension Flow {
@@ -228,6 +286,17 @@ extension Flow {
     }
 }
 
+extension ThrowingFlow {
+    /// Returns the final emitted value, or `nil` if empty, rethrowing any upstream error.
+    public func last() async throws -> Element? {
+        let result = Mutex<Element?>(nil)
+        try await self.collect { value in
+            result.withLock { $0 = value }
+        }
+        return result.withLock { $0 }
+    }
+}
+
 // MARK: - count
 
 extension Flow {
@@ -235,6 +304,17 @@ extension Flow {
     public func count() async -> Int {
         let result = Mutex(0)
         await self.collect { _ in
+            result.withLock { $0 += 1 }
+        }
+        return result.withLock { $0 }
+    }
+}
+
+extension ThrowingFlow {
+    /// Returns how many values the flow emits before completing and rethrows any upstream error.
+    public func count() async throws -> Int {
+        let result = Mutex(0)
+        try await self.collect { _ in
             result.withLock { $0 += 1 }
         }
         return result.withLock { $0 }
@@ -257,5 +337,21 @@ extension Flow {
         _ predicate: @escaping @Sendable (Element) -> Bool
     ) async -> Bool {
         await first(where: { !predicate($0) }) == nil
+    }
+}
+
+extension ThrowingFlow {
+    /// Returns whether any emitted value matches `predicate`, cancelling upstream on the first match and rethrowing errors.
+    public func contains(
+        where predicate: @escaping @Sendable (Element) async throws -> Bool
+    ) async throws -> Bool {
+        try await first(where: predicate) != nil
+    }
+
+    /// Returns whether every emitted value matches `predicate`, cancelling upstream on the first mismatch and rethrowing errors.
+    public func allSatisfy(
+        _ predicate: @escaping @Sendable (Element) async throws -> Bool
+    ) async throws -> Bool {
+        try await first(where: { try await !predicate($0) }) == nil
     }
 }
