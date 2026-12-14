@@ -115,6 +115,11 @@ where C.Instant: Sendable {
     private let duration: Duration
     private var pending: Element? = nil
     private var clockWaiter: CheckedContinuation<C.Instant?, Never>? = nil
+    /// The deadline of the newest value when no clock waiter was parked to
+    /// take it. The clock task picks it up on its next `waitForDeadline`, so a
+    /// value that arrives before the clock task parks, or while it sleeps on
+    /// an older deadline, still gets its own timer.
+    private var pendingDeadline: C.Instant? = nil
     private var outputWaiter: CheckedContinuation<Element?, Never>? = nil
     private var ready: Element? = nil
     private var done = false
@@ -125,13 +130,17 @@ where C.Instant: Sendable {
 
     /// Called from the upstream collect callback. Computes the deadline at
     /// arrival time and immediately resumes the clock task if it is waiting.
+    /// Otherwise the deadline is stored for the clock task's next wait.
     /// Yields after resuming so the clock task can call `clock.sleep` before
     /// control returns to the test's `clock.advance`.
     func elementArrived(_ value: Element, clock: C) async {
         let deadline = clock.now.advanced(by: duration)
         let waiter: CheckedContinuation<C.Instant?, Never>? = lock.withLock {
             pending = value
-            let w = clockWaiter
+            guard let w = clockWaiter else {
+                pendingDeadline = deadline
+                return nil
+            }
             clockWaiter = nil
             return w
         }
@@ -154,10 +163,12 @@ where C.Instant: Sendable {
         ow?.resume(returning: nil)
     }
 
-    /// Clock task suspends here waiting for the next deadline.
+    /// Clock task suspends here waiting for the next deadline. Returns a
+    /// stored deadline at once if a value arrived while it was not parked.
     func waitForDeadline() async -> C.Instant? {
         let earlyResult: C.Instant?? = lock.withLock {
             if done || Task.isCancelled { return .some(nil) }
+            if let d = pendingDeadline { pendingDeadline = nil; return .some(d) }
             return nil  // need to suspend
         }
         if let result = earlyResult { return result }
@@ -165,6 +176,9 @@ where C.Instant: Sendable {
             lock.withLock {
                 if done || Task.isCancelled {
                     cont.resume(returning: nil)
+                } else if let d = pendingDeadline {
+                    pendingDeadline = nil
+                    cont.resume(returning: d)
                 } else {
                     clockWaiter = cont
                 }
@@ -173,10 +187,12 @@ where C.Instant: Sendable {
     }
 
     /// Called by the clock task after `clock.sleep` finishes.
-    /// Moves the pending value to the output waiter.
+    /// Moves the pending value to the output waiter, unless a newer value
+    /// arrived during the sleep. That value restarted the window, so it waits
+    /// for its own stored deadline instead of firing early.
     func clockFired() {
         let (value, waiter): (Element?, CheckedContinuation<Element?, Never>?) = lock.withLock {
-            guard let v = pending else { return (nil, nil) }
+            guard pendingDeadline == nil, let v = pending else { return (nil, nil) }
             pending = nil
             // No output waiter is parked yet, so keep the value for the next waitForOutput.
             guard let w = outputWaiter else { ready = v; return (nil, nil) }
