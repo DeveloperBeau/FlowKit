@@ -2,7 +2,7 @@ internal import Foundation
 public import FlowCore
 public import FlowSharedModels
 
-public actor MutableSharedFlow<Element: Sendable>: SharedFlow, SubscriberCountWaiting {
+public actor MutableSharedFlow<Element: Sendable>: SharedFlow, SubscribingSharedFlow, SubscriberCountWaiting {
     private let replayCount: Int
     private let bufferCapacity: Int
     private let overflow: BufferOverflow
@@ -214,6 +214,10 @@ extension MutableSharedFlow {
         let registration = RegisteredSubscription(in: subscription, awaitingReplay: replayCount > 0)
         return Flow<Element> { [weak self] collector in
             guard registration.claimCollection() else { return }
+            if Task.isCancelled {
+                registration.cancel()
+                return
+            }
             if let self {
                 self.replayToRegistrations()
             } else {
@@ -226,6 +230,21 @@ extension MutableSharedFlow {
             }
 
             registration.cancel()
+        }
+    }
+
+    internal nonisolated func asFlow(
+        onSubscription action: @escaping @Sendable (Collector<Element>) async -> Void
+    ) -> Flow<Element> {
+        Flow<Element> { [weak self] collector in
+            guard let self else { return }
+            // Register synchronously before running the hook so values emitted
+            // by the hook (or a producer it starts) are buffered and never lost.
+            let incoming = self.subscribed()
+            await action(collector)
+            await incoming.collect { value in
+                await collector.emit(value)
+            }
         }
     }
 

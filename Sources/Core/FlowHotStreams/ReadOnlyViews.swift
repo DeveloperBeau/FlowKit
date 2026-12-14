@@ -44,14 +44,28 @@ private struct ReadOnlyStateFlow<Element: Sendable & Equatable>: StateFlow {
 
 /// A `SharedFlow` wrapper that forwards subscriptions to a
 /// `MutableSharedFlow` without exposing its mutation members.
-private struct ReadOnlySharedFlow<Element: Sendable>: SharedFlow {
+private struct ReadOnlySharedFlow<Element: Sendable>: SharedFlow, SubscribingSharedFlow, SubscriberCountWaiting {
     let base: MutableSharedFlow<Element>
 
     var subscriptionCount: Int {
         get async { await base.subscriptionCount }
     }
 
+    func waitForSubscribers(_ count: Int) async throws {
+        try await base.waitForSubscribers(count)
+    }
+
+    func waitForSubscribers(atMost count: Int) async throws {
+        try await base.waitForSubscribers(atMost: count)
+    }
+
     func asFlow() -> Flow<Element> {
         base.asFlow()
+    }
+
+    func asFlow(
+        onSubscription action: @escaping @Sendable (Collector<Element>) async -> Void
+    ) -> Flow<Element> {
+        base.asFlow(onSubscription: action)
     }
 }

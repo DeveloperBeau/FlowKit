@@ -764,3 +764,144 @@ struct StateFlowSubscribedTests {
         #expect(await state.subscriptionCount == 0)
     }
 }
+
+@Suite("SharedFlow.onSubscription", .timeLimit(.minutes(1)))
+struct SharedFlowOnSubscriptionTests {
+    @Test("onSubscription runs after registration so early tryEmit on replay:0 is never lost")
+    func runsAfterRegistration() async throws {
+        let events = MutableSharedFlow<Int>(replay: 0)
+        let countInsideHook = Recorder<Int>()
+        let watched = events.onSubscription {
+            countInsideHook.record(await events.subscriptionCount)
+            events.tryEmit(1)
+            events.tryEmit(2)
+        }
+
+        let got = await values(2, from: watched.asFlow())
+        #expect(countInsideHook.elements == [1])
+        #expect(got == [1, 2])
+    }
+
+    @Test("onSubscription collector emissions arrive before replay and live values")
+    func collectorEmissionsArriveBeforeSharedValues() async throws {
+        let events = MutableSharedFlow<Int>(replay: 2)
+        await events.emit(10)
+        await events.emit(20)
+
+        let watched = events.onSubscription { collector in
+            await collector.emit(0)
+            events.tryEmit(30)
+        }
+
+        let got = await values(4, from: watched.asFlow())
+        #expect(got == [0, 10, 20, 30])
+    }
+
+    @Test("onSubscription works on read-only asSharedFlow view")
+    func worksOnReadOnlyView() async throws {
+        let events = MutableSharedFlow<Int>(replay: 0)
+        let readOnly = events.asSharedFlow()
+        let watched = readOnly.onSubscription {
+            events.tryEmit(42)
+        }
+
+        let got = await values(1, from: watched.asFlow())
+        #expect(got == [42])
+        #expect(await watched.subscriptionCount == 0)
+    }
+
+    @Test("onSubscription works on Flow.asSharedFlow coordinated shared flow")
+    func worksOnCoordinatedSharedFlow() async throws {
+        let hookRan = Signal()
+        let shared = Flow(of: 1, 2).asSharedFlow(replay: 2, strategy: .whileSubscribed())
+        let watched = shared.onSubscription { collector in
+            hookRan.fire()
+            await collector.emit(0)
+        }
+
+        let got = await values(3, from: watched.asFlow())
+        try #require(await hookRan.fires(safetyNet: .seconds(5)), "onSubscription hook never ran")
+        #expect(got == [0, 1, 2])
+    }
+
+    @Test("chained onSubscription hooks run after registration in chain order")
+    func chainedHooksRunInOrder() async throws {
+        let events = MutableSharedFlow<String>(replay: 0)
+        let watched = events
+            .onSubscription { collector in
+                await collector.emit("first")
+                events.tryEmit("live")
+            }
+            .onSubscription { collector in
+                await collector.emit("second")
+            }
+
+        let got = await values(3, from: watched.asFlow())
+        #expect(got == ["first", "second", "live"])
+    }
+
+    @Test("cancelling inside onSubscription unregisters the subscriber and emits nothing after cancel")
+    func cancellationInsideHookUnregistersCleanly() async throws {
+        let events = MutableSharedFlow<Int>(replay: 0)
+        let hookEntered = Signal()
+        let received = Recorder<Int>()
+        let watched = events.onSubscription {
+            hookEntered.fire()
+            await parkUntilCancelled()
+            events.tryEmit(99)
+        }
+
+        let task = Task {
+            await watched.asFlow().collect { received.record($0) }
+        }
+        defer { task.cancel() }
+
+        try #require(await hookEntered.fires(safetyNet: .seconds(5)), "onSubscription hook never started")
+        #expect(await events.subscriptionCount == 1)
+        task.cancel()
+        try #require(await task.returns(safetyNet: .seconds(5)), "cancelled collection never ended")
+        try #require(
+            await waitReturns { try await events.waitForSubscribers(atMost: 0) },
+            "subscriber count never dropped to zero after cancellation"
+        )
+        #expect(received.elements.isEmpty)
+    }
+
+    @Test("Seeded fuzz: onSubscription delivers collector prefix, replay, and hook-triggered live emissions in order")
+    func seededFuzzOnSubscription() async throws {
+        let seed: UInt64 = 20_261_219
+        print("SharedFlowOnSubscriptionTests fuzz seed: \(seed)")
+        var rng = SeededGenerator(state: seed)
+
+        for round in 0..<60 {
+            let replay = Int.random(in: 0...4, using: &rng)
+            let preCount = Int.random(in: 0...6, using: &rng)
+            let prefixCount = Int.random(in: 0...3, using: &rng)
+            let hookEmitCount = Int.random(in: 1...5, using: &rng)
+
+            let events = MutableSharedFlow<Int>(replay: replay)
+            var preValues: [Int] = []
+            for i in 0..<preCount {
+                let v = 100 + i
+                preValues.append(v)
+                events.tryEmit(v)
+            }
+            let expectedReplay = replay == 0 ? [] : Array(preValues.suffix(replay))
+            let expectedPrefix = (0..<prefixCount).map { 10 + $0 }
+            let expectedLive = (0..<hookEmitCount).map { 1000 + $0 }
+            let expected = expectedPrefix + expectedReplay + expectedLive
+
+            let watched = events.onSubscription { collector in
+                for v in expectedPrefix {
+                    await collector.emit(v)
+                }
+                for v in expectedLive {
+                    events.tryEmit(v)
+                }
+            }
+
+            let got = await values(expected.count, from: watched.asFlow())
+            #expect(got == expected, "round \(round), seed \(seed)")
+        }
+    }
+}
