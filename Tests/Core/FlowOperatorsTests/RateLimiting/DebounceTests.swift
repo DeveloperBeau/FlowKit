@@ -159,4 +159,63 @@ struct DebounceTests {
             try await tester.expectCompletion()
         }
     }
+
+    @Test("debounce flushes the held value immediately when upstream completes")
+    func flushesHeldValueOnCompletion() async throws {
+        let clock = TestClock()
+        let releaseUpstream = Signal()
+        let upstream = Flow<Int> { collector in
+            await collector.emit(42)
+            await releaseUpstream.wait()
+        }
+        let received = Recorder<Int>()
+        let task = Task {
+            await upstream.debounce(for: .seconds(60), clock: clock).collect { received.record($0) }
+        }
+        defer {
+            releaseUpstream.fire()
+            task.cancel()
+        }
+
+        try #require(await clock.registersSleepers(1), "the debounce timer never started")
+        // Complete upstream without advancing the 60s clock.
+        releaseUpstream.fire()
+        try #require(await task.returns(safetyNet: .seconds(5)), "debounce hung waiting for the pending timer on completion")
+        #expect(received.elements == [42], "the held value must be flushed on normal upstream completion")
+        #expect(clock.sleeperCount == 0, "the pending timer must be cancelled on completion")
+    }
+
+    @Test("debounce flushes only the latest value on burst completion")
+    func flushesOnlyLatestOnBurstCompletion() async throws {
+        let clock = TestClock()
+        let received = Recorder<Int>()
+        let task = Task {
+            await Flow(of: 1, 2, 3).debounce(for: .seconds(60), clock: clock).collect { received.record($0) }
+        }
+        defer { task.cancel() }
+
+        try #require(await task.returns(safetyNet: .seconds(5)), "debounce hung on finite burst completion")
+        #expect(received.elements == [3], "only the final held value must be flushed")
+        #expect(clock.sleeperCount == 0, "no timer may remain after completion")
+    }
+
+    @Test("debounce does not flush the held value when cancelled")
+    func doesNotFlushHeldValueWhenCancelled() async throws {
+        let clock = TestClock()
+        let upstream = Flow<Int> { collector in
+            await collector.emit(99)
+            await parkUntilCancelled()
+        }
+        let received = Recorder<Int>()
+        let task = Task {
+            await upstream.debounce(for: .seconds(60), clock: clock).collect { received.record($0) }
+        }
+        defer { task.cancel() }
+
+        try #require(await clock.registersSleepers(1), "the debounce timer never started")
+        task.cancel()
+        try #require(await task.returns(safetyNet: .seconds(5)), "cancelled debounce never ended")
+        #expect(received.elements.isEmpty, "a cancelled collector must not receive the held value")
+        #expect(clock.sleeperCount == 0, "the pending timer must be cancelled")
+    }
 }
