@@ -67,7 +67,9 @@ extension ThrowingFlow {
                         if Task.isCancelled { break }
                     }
                 }
-                try await group.waitForAll()
+                // Rethrow the first child error at once. Leaving the scope by
+                // a throw cancels a busy producer that is not parked on the channel.
+                for try await _ in group {}
             }
             if let error = failure.withLock({ $0 }) { throw error }
         }
