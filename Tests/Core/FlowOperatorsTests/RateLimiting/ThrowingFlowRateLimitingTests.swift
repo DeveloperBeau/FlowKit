@@ -523,6 +523,45 @@ struct ThrowingFlowRateLimitingTests {
         }
     }
 
+    @Test("ThrowingFlow.throttle rethrows a downstream error while the upstream stays open")
+    func throttleDownstreamErrorWithOpenUpstreamRethrows() async throws {
+        let clock = TestClock()
+        let upstream = ThrowingFlow<Int> { collector in
+            try await collector.emit(1)
+            await parkUntilCancelled()
+        }
+        let task = Task {
+            try await upstream.throttle(for: .seconds(60), clock: clock).collect { _ in
+                throw DebounceBoom()
+            }
+        }
+        defer { task.cancel() }
+
+        try #require(await task.returns(safetyNet: .seconds(5)), "the downstream error was held by the open upstream")
+        await #expect(throws: DebounceBoom()) { try await task.value }
+        try #require(await clearsSleepers(on: clock), "the throttle window timer was never cancelled")
+    }
+
+    @Test("ThrowingFlow.throttle cancels the open upstream on a downstream error")
+    func throttleDownstreamErrorCancelsOpenUpstream() async throws {
+        let clock = TestClock()
+        let upstreamCancelled = Signal()
+        let upstream = ThrowingFlow<Int> { collector in
+            try await collector.emit(1)
+            await parkUntilCancelled()
+            if Task.isCancelled { upstreamCancelled.fire() }
+        }
+        let task = Task {
+            try await upstream.throttle(for: .seconds(60), clock: clock).collect { _ in
+                throw DebounceBoom()
+            }
+        }
+        defer { task.cancel() }
+
+        try #require(await upstreamCancelled.fires(safetyNet: .seconds(5)), "the open upstream was never cancelled")
+        try #require(await task.returns(safetyNet: .seconds(5)), "the collection never ended")
+    }
+
     // MARK: - removeDuplicates
 
     @Test("ThrowingFlow.removeDuplicates drops consecutive equals")
@@ -601,5 +640,53 @@ struct ThrowingFlowRateLimitingTests {
         try await flow.sample(every: .seconds(1), clock: clock).probing { tester in
             try await tester.expectError(SampleError())
         }
+    }
+
+    @Test("ThrowingFlow.sample rethrows a downstream error while the upstream stays open")
+    func sampleDownstreamErrorWithOpenUpstreamRethrows() async throws {
+        let clock = TestClock()
+        let stored = Signal()
+        let upstream = ThrowingFlow<Int> { collector in
+            try await collector.emit(1)
+            stored.fire()
+            await parkUntilCancelled()
+        }
+        let task = Task {
+            try await upstream.sample(every: .seconds(1), clock: clock).collect { _ in
+                throw DebounceBoom()
+            }
+        }
+        defer { task.cancel() }
+
+        try #require(await stored.fires(safetyNet: .seconds(5)), "the upstream never stored the value")
+        try #require(await registersSleeper(on: clock), "the sample timer never started")
+        await clock.advance(by: .seconds(1))
+        try #require(await task.returns(safetyNet: .seconds(5)), "the downstream error was held by the open upstream")
+        await #expect(throws: DebounceBoom()) { try await task.value }
+    }
+
+    @Test("ThrowingFlow.sample cancels the open upstream on a downstream error")
+    func sampleDownstreamErrorCancelsOpenUpstream() async throws {
+        let clock = TestClock()
+        let stored = Signal()
+        let upstreamCancelled = Signal()
+        let upstream = ThrowingFlow<Int> { collector in
+            try await collector.emit(1)
+            stored.fire()
+            await parkUntilCancelled()
+            if Task.isCancelled { upstreamCancelled.fire() }
+        }
+        let task = Task {
+            try await upstream.sample(every: .seconds(1), clock: clock).collect { _ in
+                throw DebounceBoom()
+            }
+        }
+        defer { task.cancel() }
+
+        try #require(await stored.fires(safetyNet: .seconds(5)), "the upstream never stored the value")
+        try #require(await registersSleeper(on: clock), "the sample timer never started")
+        await clock.advance(by: .seconds(1))
+        try #require(await upstreamCancelled.fires(safetyNet: .seconds(5)), "the open upstream was never cancelled")
+        try #require(await task.returns(safetyNet: .seconds(5)), "the collection never ended")
     }
 }

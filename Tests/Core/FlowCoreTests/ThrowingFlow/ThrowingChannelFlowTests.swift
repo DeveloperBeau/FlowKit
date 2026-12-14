@@ -40,7 +40,7 @@ private struct SplitMix64: RandomNumberGenerator {
     }
 }
 
-@Suite("ThrowingFlow channelFlow / callbackFlow builders")
+@Suite("ThrowingFlow channelFlow / callbackFlow builders", .timeLimit(.minutes(1)))
 struct ThrowingChannelFlowTests {
     // MARK: - Success
 
@@ -546,5 +546,37 @@ struct ThrowingChannelFlowTests {
                 "round \(round), seed \(seed)"
             )
         }
+    }
+
+    @Test("channelFlow rethrows a downstream error while a producer is busy outside the channel")
+    func channelFlowDownstreamErrorWithBusyProducerRethrows() async throws {
+        let flow = ThrowingFlow<Int>.channelFlow { scope in
+            _ = await scope.send(1)
+            await parkUntilCancelled()
+        }
+        let task = Task {
+            try await flow.collect { _ in throw BridgeError.failed(42) }
+        }
+        defer { task.cancel() }
+
+        try #require(await task.returns(safetyNet: .seconds(5)), "the downstream error was held by the busy producer")
+        await #expect(throws: BridgeError.failed(42)) { try await task.value }
+    }
+
+    @Test("channelFlow cancels a busy producer when downstream throws")
+    func channelFlowDownstreamErrorCancelsBusyProducer() async throws {
+        let producerCancelled = Signal()
+        let flow = ThrowingFlow<Int>.channelFlow { scope in
+            _ = await scope.send(1)
+            await parkUntilCancelled()
+            if Task.isCancelled { producerCancelled.fire() }
+        }
+        let task = Task {
+            try await flow.collect { _ in throw BridgeError.failed(42) }
+        }
+        defer { task.cancel() }
+
+        try #require(await producerCancelled.fires(safetyNet: .seconds(5)), "the busy producer was never cancelled")
+        try #require(await task.returns(safetyNet: .seconds(5)), "the collection never ended")
     }
 }

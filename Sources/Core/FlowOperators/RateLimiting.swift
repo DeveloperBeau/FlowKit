@@ -299,7 +299,9 @@ extension ThrowingFlow {
                         try await downstream.emit(value)
                     }
                 }
-                try await group.waitForAll()
+                // Rethrow the first child error at once. Leaving the scope by
+                // a throw cancels the other child, including an open upstream.
+                for try await _ in group {}
             }
         }
     }
@@ -509,7 +511,9 @@ extension ThrowingFlow {
                         }
                     }
                 }
-                try await group.waitForAll()
+                // Rethrow the first child error at once. Leaving the scope by
+                // a throw cancels the other child, including an open upstream.
+                for try await _ in group {}
             }
         }
     }
