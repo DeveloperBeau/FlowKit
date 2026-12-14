@@ -187,3 +187,327 @@ struct EmitAllTests {
         #expect(stateFirst == 7)
     }
 }
+
+private struct TerminalBoom: Error, Equatable {
+    let code: Int
+}
+
+private struct TerminalSplitMix64: RandomNumberGenerator {
+    var state: UInt64
+
+    mutating func next() -> UInt64 {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var mixed = state
+        mixed = (mixed ^ (mixed >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        mixed = (mixed ^ (mixed >> 27)) &* 0x94D0_49BB_1331_11EB
+        return mixed ^ (mixed >> 31)
+    }
+}
+
+@Suite("ThrowingFlow terminal operators", .timeLimit(.minutes(1)))
+struct ThrowingFlowTerminalTests {
+    @Test("toArray collects all values in order")
+    func toArrayCollectsValues() async throws {
+        let values = try await ThrowingFlow(of: 10, 20, 30).toArray()
+        #expect(values == [10, 20, 30])
+    }
+
+    @Test("toArray returns empty array on empty flow")
+    func toArrayEmpty() async throws {
+        let values = try await ThrowingFlow<Int>.empty.toArray()
+        #expect(values.isEmpty)
+    }
+
+    @Test("toArray rethrows upstream error")
+    func toArrayRethrowsError() async {
+        let flow = ThrowingFlow<Int> { collector in
+            try await collector.emit(1)
+            throw TerminalBoom(code: 1)
+        }
+        await #expect(throws: TerminalBoom(code: 1)) {
+            _ = try await flow.toArray()
+        }
+    }
+
+    @Test("last returns the final emitted value")
+    func lastReturnsFinalValue() async throws {
+        let value = try await ThrowingFlow(of: "a", "b", "c").last()
+        #expect(value == "c")
+    }
+
+    @Test("last returns nil on empty flow")
+    func lastEmpty() async throws {
+        let value = try await ThrowingFlow<Int>.empty.last()
+        #expect(value == nil)
+    }
+
+    @Test("last rethrows upstream error")
+    func lastRethrowsError() async {
+        let flow = ThrowingFlow<Int> { collector in
+            try await collector.emit(1)
+            throw TerminalBoom(code: 2)
+        }
+        await #expect(throws: TerminalBoom(code: 2)) {
+            _ = try await flow.last()
+        }
+    }
+
+    @Test("count returns the number of emitted values")
+    func countReturnsTotal() async throws {
+        let total = try await ThrowingFlow(of: 1, 2, 3, 4).count()
+        #expect(total == 4)
+        let empty = try await ThrowingFlow<Int>.empty.count()
+        #expect(empty == 0)
+    }
+
+    @Test("count rethrows upstream error")
+    func countRethrowsError() async {
+        let flow = ThrowingFlow<Int> { collector in
+            try await collector.emit(1)
+            throw TerminalBoom(code: 3)
+        }
+        await #expect(throws: TerminalBoom(code: 3)) {
+            _ = try await flow.count()
+        }
+    }
+
+    @Test("reduce accumulates values and returns initialResult when empty")
+    func reduceAccumulates() async throws {
+        let sum = try await ThrowingFlow(of: 1, 2, 3, 4).reduce(0) { $0 + $1 }
+        #expect(sum == 10)
+        let empty = try await ThrowingFlow<Int>.empty.reduce(99) { $0 + $1 }
+        #expect(empty == 99)
+    }
+
+    @Test("reduce rethrows upstream and accumulator errors")
+    func reduceRethrowsErrors() async {
+        let failingUpstream = ThrowingFlow<Int> { collector in
+            try await collector.emit(1)
+            throw TerminalBoom(code: 4)
+        }
+        await #expect(throws: TerminalBoom(code: 4)) {
+            _ = try await failingUpstream.reduce(0) { $0 + $1 }
+        }
+
+        await #expect(throws: TerminalBoom(code: 5)) {
+            _ = try await ThrowingFlow(of: 1, 2, 3).reduce(0) { acc, value in
+                if value == 2 { throw TerminalBoom(code: 5) }
+                return acc + value
+            }
+        }
+    }
+
+    @Test("exactlyOne returns the sole emitted value")
+    func exactlyOneSucceeds() async throws {
+        let value = try await ThrowingFlow(of: 42).exactlyOne()
+        #expect(value == 42)
+    }
+
+    @Test("exactlyOne throws ExactlyOneError on zero or multiple values and rethrows upstream error")
+    func exactlyOneFailurePaths() async {
+        do {
+            _ = try await ThrowingFlow<Int>.empty.exactlyOne()
+            Issue.record("expected ExactlyOneError for empty flow")
+        } catch let error as ExactlyOneError {
+            #expect(error.count == 0)
+        } catch {
+            Issue.record("unexpected error: \(error)")
+        }
+
+        do {
+            _ = try await ThrowingFlow(of: 1, 2, 3).exactlyOne()
+            Issue.record("expected ExactlyOneError for multi-value flow")
+        } catch let error as ExactlyOneError {
+            #expect(error.count == 3)
+        } catch {
+            Issue.record("unexpected error: \(error)")
+        }
+
+        let failing = ThrowingFlow<Int> { collector in
+            try await collector.emit(1)
+            throw TerminalBoom(code: 6)
+        }
+        await #expect(throws: TerminalBoom(code: 6)) {
+            _ = try await failing.exactlyOne()
+        }
+    }
+
+    @Test("collectLatest cancels superseded action and completes the latest")
+    func collectLatestCancelsSuperseded() async throws {
+        let firstStarted = Signal()
+        let firstCancelled = Signal()
+        let completed = Recorder<Int>()
+
+        let flow = ThrowingFlow<Int> { collector in
+            try await collector.emit(1)
+            try #require(await firstStarted.fires(safetyNet: .seconds(5)), "first action never started")
+            try await collector.emit(2)
+        }
+
+        try await flow.collectLatest { value in
+            if value == 1 {
+                firstStarted.fire()
+                await parkUntilCancelled()
+                if Task.isCancelled { firstCancelled.fire() }
+                return
+            }
+            completed.record(value)
+        }
+
+        try #require(await firstCancelled.fires(safetyNet: .seconds(5)), "first action was never cancelled")
+        #expect(completed.elements == [2])
+    }
+
+    @Test("collectLatest rethrows active action error while upstream stays open")
+    func collectLatestRethrowsActionErrorWithOpenUpstream() async throws {
+        let upstreamCancelled = Signal()
+        let flow = ThrowingFlow<Int> { collector in
+            try await collector.emit(1)
+            await parkUntilCancelled()
+            if Task.isCancelled { upstreamCancelled.fire() }
+        }
+        let task = Task {
+            try await flow.collectLatest { _ in
+                throw TerminalBoom(code: 7)
+            }
+        }
+        defer { task.cancel() }
+
+        try #require(await task.returns(safetyNet: .seconds(5)), "action error was held by the open upstream")
+        await #expect(throws: TerminalBoom(code: 7)) { try await task.value }
+        try #require(await upstreamCancelled.fires(safetyNet: .seconds(5)), "open upstream was never cancelled")
+    }
+
+    @Test("collectLatest rethrows upstream error and cancels active action")
+    func collectLatestRethrowsUpstreamError() async throws {
+        let actionStarted = Signal()
+        let actionCancelled = Signal()
+        let flow = ThrowingFlow<Int> { collector in
+            try await collector.emit(1)
+            try #require(await actionStarted.fires(safetyNet: .seconds(5)), "action never started")
+            throw TerminalBoom(code: 8)
+        }
+        let task = Task {
+            try await flow.collectLatest { _ in
+                actionStarted.fire()
+                await parkUntilCancelled()
+                if Task.isCancelled { actionCancelled.fire() }
+            }
+        }
+        defer { task.cancel() }
+
+        try #require(await task.returns(safetyNet: .seconds(5)), "upstream error was held by the parked action")
+        await #expect(throws: TerminalBoom(code: 8)) { try await task.value }
+        try #require(await actionCancelled.fires(safetyNet: .seconds(5)), "parked action was never cancelled")
+    }
+
+    @Test("contains short-circuits and cancels upstream on first match")
+    func containsShortCircuits() async throws {
+        let upstreamCancelled = Signal()
+        let flow = ThrowingFlow<Int> { collector in
+            try await collector.emit(1)
+            try await collector.emit(2)
+            await parkUntilCancelled()
+            if Task.isCancelled { upstreamCancelled.fire() }
+        }
+        let found = try await flow.contains { $0 == 2 }
+        #expect(found)
+        try #require(await upstreamCancelled.fires(safetyNet: .seconds(5)), "upstream was not cancelled after match")
+
+        let missing = try await ThrowingFlow(of: 1, 2, 3).contains { $0 == 9 }
+        #expect(!missing)
+    }
+
+    @Test("contains rethrows upstream and predicate errors")
+    func containsRethrowsErrors() async {
+        let failing = ThrowingFlow<Int> { collector in
+            try await collector.emit(1)
+            throw TerminalBoom(code: 9)
+        }
+        await #expect(throws: TerminalBoom(code: 9)) {
+            _ = try await failing.contains { $0 == 99 }
+        }
+        await #expect(throws: TerminalBoom(code: 10)) {
+            _ = try await ThrowingFlow(of: 1, 2).contains { _ in throw TerminalBoom(code: 10) }
+        }
+    }
+
+    @Test("allSatisfy short-circuits on first mismatch and returns true when empty")
+    func allSatisfyShortCircuitsAndEmpty() async throws {
+        let upstreamCancelled = Signal()
+        let flow = ThrowingFlow<Int> { collector in
+            try await collector.emit(2)
+            try await collector.emit(3)
+            await parkUntilCancelled()
+            if Task.isCancelled { upstreamCancelled.fire() }
+        }
+        let result = try await flow.allSatisfy { $0.isMultiple(of: 2) }
+        #expect(!result)
+        try #require(await upstreamCancelled.fires(safetyNet: .seconds(5)), "upstream was not cancelled after mismatch")
+
+        #expect(try await ThrowingFlow(of: 2, 4, 6).allSatisfy { $0.isMultiple(of: 2) })
+        #expect(try await ThrowingFlow<Int>.empty.allSatisfy { _ in false })
+    }
+
+    @Test("allSatisfy rethrows upstream and predicate errors")
+    func allSatisfyRethrowsErrors() async {
+        let failing = ThrowingFlow<Int> { collector in
+            try await collector.emit(2)
+            throw TerminalBoom(code: 11)
+        }
+        await #expect(throws: TerminalBoom(code: 11)) {
+            _ = try await failing.allSatisfy { $0.isMultiple(of: 2) }
+        }
+        await #expect(throws: TerminalBoom(code: 12)) {
+            _ = try await ThrowingFlow(of: 2, 4).allSatisfy { _ in throw TerminalBoom(code: 12) }
+        }
+    }
+
+    @Test("Seeded fuzz: ThrowingFlow terminals match Array reference semantics")
+    func seededFuzzMatchesArrayReference() async throws {
+        let seed: UInt64 = 20_261_215
+        print("ThrowingFlowTerminalTests fuzz seed: \(seed)")
+        var rng = TerminalSplitMix64(state: seed)
+
+        for round in 0..<100 {
+            let len = Int.random(in: 0...15, using: &rng)
+            var values: [Int] = []
+            values.reserveCapacity(len)
+            for _ in 0..<len {
+                values.append(Int.random(in: -10...10, using: &rng))
+            }
+            let shouldFail = Int.random(in: 0...4, using: &rng) == 0
+            let expected = values
+            let flow = ThrowingFlow<Int> { collector in
+                for v in expected {
+                    try await collector.emit(v)
+                }
+                if shouldFail {
+                    throw TerminalBoom(code: round)
+                }
+            }
+
+            if shouldFail {
+                await #expect(throws: TerminalBoom(code: round), "toArray round \(round), seed \(seed)") {
+                    _ = try await flow.toArray()
+                }
+                await #expect(throws: TerminalBoom(code: round), "last round \(round), seed \(seed)") {
+                    _ = try await flow.last()
+                }
+                await #expect(throws: TerminalBoom(code: round), "count round \(round), seed \(seed)") {
+                    _ = try await flow.count()
+                }
+                await #expect(throws: TerminalBoom(code: round), "reduce round \(round), seed \(seed)") {
+                    _ = try await flow.reduce(0) { $0 + $1 }
+                }
+            } else {
+                #expect(try await flow.toArray() == expected, "toArray round \(round), seed \(seed)")
+                #expect(try await flow.last() == expected.last, "last round \(round), seed \(seed)")
+                #expect(try await flow.count() == expected.count, "count round \(round), seed \(seed)")
+                #expect(try await flow.reduce(0) { $0 + $1 } == expected.reduce(0, +), "reduce round \(round), seed \(seed)")
+                #expect(try await flow.contains { $0 > 5 } == expected.contains { $0 > 5 }, "contains round \(round), seed \(seed)")
+                #expect(try await flow.allSatisfy { $0 >= -5 } == expected.allSatisfy { $0 >= -5 }, "allSatisfy round \(round), seed \(seed)")
+            }
+        }
+    }
+}
