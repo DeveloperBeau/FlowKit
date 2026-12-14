@@ -15,9 +15,9 @@ extension Flow where Element: Sendable {
     /// different actor can slip through that window. Keep mutation and
     /// observation on one actor and no change is missed.
     @available(iOS 17, macOS 14, tvOS 17, watchOS 10, visionOS 1, *)
-    public init<Root: Observable & AnyObject & Sendable, KP: KeyPath<Root, Element> & Sendable>(
+    public init<Root: Observable & AnyObject & Sendable>(
         observing root: Root,
-        _ keyPath: KP,
+        _ keyPath: KeyPath<Root, Element> & Sendable,
         isolation: isolated (any Actor)? = #isolation
     ) where Element: Equatable {
         let boundActor: (any Actor)? = isolation
@@ -37,9 +37,9 @@ extension Flow where Element: Sendable {
 /// with the observation loop pinned to `isolation` so it stays serialized with
 /// mutations on that actor.
 @available(iOS 17, macOS 14, tvOS 17, watchOS 10, visionOS 1, *)
-private func _observationStream<Root: Observable & AnyObject & Sendable, Value: Sendable & Equatable, KP: KeyPath<Root, Value> & Sendable>(
+private func _observationStream<Root: Observable & AnyObject & Sendable, Value: Sendable & Equatable>(
     of root: Root,
-    keyPath: KP,
+    keyPath: KeyPath<Root, Value> & Sendable,
     isolation: (any Actor)?
 ) -> AsyncStream<Value> {
     let (stream, continuation) = AsyncStream<Value>.makeStream()
@@ -54,9 +54,9 @@ private func _observationStream<Root: Observable & AnyObject & Sendable, Value: 
 /// cancelled. Runs isolated to `isolation`; re-reading after each change means
 /// the latest value is always delivered even across a burst.
 @available(iOS 17, macOS 14, tvOS 17, watchOS 10, visionOS 1, *)
-private func _runObservationLoop<Root: Observable & AnyObject & Sendable, Value: Sendable & Equatable, KP: KeyPath<Root, Value> & Sendable>(
+private func _runObservationLoop<Root: Observable & AnyObject & Sendable, Value: Sendable & Equatable>(
     root: Root,
-    keyPath: KP,
+    keyPath: KeyPath<Root, Value> & Sendable,
     continuation: AsyncStream<Value>.Continuation,
     isolation: isolated (any Actor)?
 ) async {
@@ -74,13 +74,13 @@ private func _runObservationLoop<Root: Observable & AnyObject & Sendable, Value:
 /// Suspends until `keyPath` differs from `previous`, or the task is cancelled.
 /// After arming the observation it re-reads: a change that landed in the gap
 /// between the last read and this registration already fired its `onChange`, so
-/// arming alone would miss it — comparing to `previous` catches it and resumes
-/// immediately. The continuation is resumed exactly once — by `onChange`, by the
-/// gap re-read, or by cancellation — guarded by a lock so they can race safely.
+/// arming alone would miss it. Comparing to `previous` catches it and resumes
+/// immediately. The continuation is resumed exactly once, by `onChange`, by the
+/// gap re-read, or by cancellation, guarded by a lock so they can race safely.
 @available(iOS 17, macOS 14, tvOS 17, watchOS 10, visionOS 1, *)
-private func _awaitChange<Root: Observable & AnyObject & Sendable, Value: Equatable, KP: KeyPath<Root, Value> & Sendable>(
+private func _awaitChange<Root: Observable & AnyObject & Sendable, Value: Equatable>(
     of root: Root,
-    keyPath: KP,
+    keyPath: KeyPath<Root, Value> & Sendable,
     since previous: Value,
     isolation: isolated (any Actor)?
 ) async {
