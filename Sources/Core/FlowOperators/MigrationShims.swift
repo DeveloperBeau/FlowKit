@@ -23,10 +23,10 @@ extension Flow {
     @available(*, unavailable, message: "use onStart { await $0.emit(value) } to prepend a value")
     public func startWith(_ value: Element) -> Flow<Element> { fatalError() }
 
-    @available(*, unavailable, message: "there is no scheduler hopping; isolate the collecting side with an actor or @MainActor")
+    @available(*, unavailable, message: "use flowOn(_:) or flowOn(priority:) for upstream execution, and isolate the collecting side with an actor or @MainActor")
     public func observe(on scheduler: Any) -> Flow<Element> { fatalError() }
 
-    @available(*, unavailable, message: "there is no scheduler hopping; the flow body runs where it is collected")
+    @available(*, unavailable, message: "use flowOn(_:) or flowOn(priority:) to run upstream work on another executor or priority")
     public func subscribeOn(_ scheduler: Any) -> Flow<Element> { fatalError() }
 
     @available(*, unavailable, message: "use combineLatest and read the other flow's latest value from the tuple")
@@ -56,7 +56,7 @@ extension Flow {
     @available(*, unavailable, message: "flows need no type erasure; Flow<Element> is already the universal currency")
     public func eraseToAnyPublisher() -> Flow<Element> { fatalError() }
 
-    @available(*, unavailable, message: "there is no scheduler hopping; isolate the collecting side with an actor or @MainActor")
+    @available(*, unavailable, message: "use flowOn(_:) or flowOn(priority:) for upstream execution, and isolate the collecting side with an actor or @MainActor")
     public func receive(on scheduler: Any) -> Flow<Element> { fatalError() }
 
     @available(*, unavailable, renamed: "mapThrowing(_:)")
