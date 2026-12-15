@@ -34,33 +34,40 @@ public struct ProducerScope<Element: Sendable>: Sendable {
     }
 
     @usableFromInline
-    internal let continuation: AsyncStream<Element>.Continuation
+    internal let continuation: AsyncStream<Element>.Continuation?
     @usableFromInline
     internal let closeState: Mutex<CloseState>
     /// Backpressure gate for the `.suspend` overflow policy; `nil` under the
-    /// dropping policies and for unbounded channels, where ``send(_:)`` never
-    /// suspends.
+    /// dropping policies, unbounded channels, and rendezvous channels.
     internal let gate: SendGate?
+    /// Synchronous handoff channel used by ``ChannelCapacity/rendezvous``.
+    internal let rendezvous: RendezvousChannel<Element>?
 
     internal init(
-        continuation: AsyncStream<Element>.Continuation,
+        continuation: AsyncStream<Element>.Continuation?,
         closeState: Mutex<CloseState>,
-        gate: SendGate? = nil
+        gate: SendGate? = nil,
+        rendezvous: RendezvousChannel<Element>? = nil
     ) {
         self.continuation = continuation
         self.closeState = closeState
         self.gate = gate
+        self.rendezvous = rendezvous
     }
 
     /// Pushes `value` downstream without suspending. Safe to call from a
     /// synchronous callback on any thread.
     ///
-    /// - Returns: ``ChannelSendResult/enqueued`` when buffered,
-    ///   ``ChannelSendResult/dropped`` when the buffer was full under a
-    ///   dropping policy, or ``ChannelSendResult/closed`` once the flow has
-    ///   ended.
+    /// - Returns: ``ChannelSendResult/enqueued`` when buffered (or handed to a
+    ///   parked rendezvous collector), ``ChannelSendResult/dropped`` when the
+    ///   buffer was full under a dropping policy or no rendezvous collector was
+    ///   waiting, or ``ChannelSendResult/closed`` once the flow has ended.
     @discardableResult
     public func trySend(_ value: Element) -> ChannelSendResult {
+        if let rendezvous {
+            return rendezvous.trySend(value)
+        }
+        guard let continuation else { return .closed }
         switch continuation.yield(value) {
         case .enqueued:
             return .enqueued
@@ -74,20 +81,21 @@ public struct ProducerScope<Element: Sendable>: Sendable {
     }
 
     /// Pushes `value` downstream, suspending for backpressure under the
-    /// `.suspend` overflow policy.
+    /// `.suspend` overflow policy or ``ChannelCapacity/rendezvous``.
     ///
     /// With `onBufferOverflow: .suspend` and a positive `bufferCapacity`, this
     /// suspends while the channel already holds `bufferCapacity` unconsumed
     /// values and resumes once the collector has processed one, so a slow
-    /// downstream pauses the producer instead of losing values. Under the
-    /// dropping policies or an unbounded channel it behaves exactly like
-    /// ``trySend(_:)`` and never suspends.
+    /// downstream pauses the producer instead of losing values. With
+    /// ``ChannelCapacity/rendezvous``, each `send` suspends until the collector
+    /// takes the value. Under the dropping policies or an unbounded channel it
+    /// behaves like ``trySend(_:)`` and never suspends.
     ///
     /// Only suspending sends participate in backpressure; a ``trySend(_:)``
     /// on the same channel enqueues without occupying a slot.
     ///
     /// - Parameter value: The value to deliver downstream.
-    /// - Returns: ``ChannelSendResult/enqueued`` when buffered;
+    /// - Returns: ``ChannelSendResult/enqueued`` when buffered or handed off;
     ///   ``ChannelSendResult/dropped`` when a dropping policy discarded it;
     ///   ``ChannelSendResult/closed`` when the channel was already closed,
     ///   including a ``close()`` racing the send, and cancellation of the
@@ -96,6 +104,9 @@ public struct ProducerScope<Element: Sendable>: Sendable {
     @discardableResult
     public func send(_ value: Element) async -> ChannelSendResult {
         guard !isClosedForSend else { return .closed }
+        if let rendezvous {
+            return await rendezvous.send(value)
+        }
         if let gate {
             let id = UUID()
             let acquired = await withTaskCancellationHandler {
@@ -124,7 +135,12 @@ public struct ProducerScope<Element: Sendable>: Sendable {
     /// Ends the flow from the producer side. The collector's `collect` returns
     /// once the already-buffered values drain.
     public func close() {
-        continuation.finish()
+        if let rendezvous {
+            rendezvous.close()
+            markClosed()
+        } else {
+            continuation?.finish()
+        }
     }
 
     /// Suspends the producer block until the flow closes because the
@@ -166,9 +182,12 @@ public struct ProducerScope<Element: Sendable>: Sendable {
             return (state.waiter, true)
         }
         waiter?.resume()
-        if firstClose, let gate {
-            // Wake any producer suspended in `send` so teardown can finish.
-            Task { await gate.close() }
+        if firstClose {
+            rendezvous?.close()
+            if let gate {
+                // Wake any producer suspended in `send` so teardown can finish.
+                Task { await gate.close() }
+            }
         }
     }
 }
@@ -235,6 +254,75 @@ extension Flow {
                     continuation.finish()
                 }
                 await group.waitForAll()
+            }
+        }
+    }
+
+    /// Builds a cold flow from a producer block using a named ``ChannelCapacity`` preset.
+    public static func channelFlow(
+        capacity: ChannelCapacity,
+        onBufferOverflow: BufferOverflow = .suspend,
+        _ block: @escaping @Sendable (ProducerScope<Element>) async -> Void
+    ) -> Flow<Element> {
+        switch capacity {
+        case .rendezvous:
+            return rendezvousChannelFlow(block)
+        case .buffered(let count):
+            if count <= 0 {
+                return rendezvousChannelFlow(block)
+            }
+            return channelFlow(bufferCapacity: count, onBufferOverflow: onBufferOverflow, block)
+        case .conflated:
+            return channelFlow(bufferCapacity: 1, onBufferOverflow: .dropOldest, block)
+        case .unlimited:
+            return channelFlow(bufferCapacity: 0, onBufferOverflow: .dropOldest, block)
+        }
+    }
+
+    private static func rendezvousChannelFlow(
+        _ block: @escaping @Sendable (ProducerScope<Element>) async -> Void
+    ) -> Flow<Element> {
+        Flow { downstream in
+            let rendezvous = RendezvousChannel<Element>()
+            let scope = ProducerScope<Element>(
+                continuation: nil,
+                closeState: Mutex(.init()),
+                gate: nil,
+                rendezvous: rendezvous
+            )
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    await block(scope)
+                    rendezvous.close()
+                    scope.markClosed()
+                }
+                group.addTask {
+                    defer {
+                        rendezvous.close()
+                        scope.markClosed()
+                    }
+                    while let value = await rendezvous.receive() {
+                        await downstream.emit(value)
+                        if Task.isCancelled { break }
+                    }
+                }
+                await group.waitForAll()
+            }
+        }
+    }
+
+    /// A ``channelFlow(capacity:onBufferOverflow:_:)`` for bridging a callback or delegate API using a named ``ChannelCapacity`` preset.
+    public static func callbackFlow(
+        capacity: ChannelCapacity,
+        onBufferOverflow: BufferOverflow = .suspend,
+        onMissingAwaitClose: (@Sendable () -> Void)? = nil,
+        _ block: @escaping @Sendable (ProducerScope<Element>) async -> Void
+    ) -> Flow<Element> {
+        channelFlow(capacity: capacity, onBufferOverflow: onBufferOverflow) { scope in
+            await block(scope)
+            let properlyClosed = scope.closeState.withLock { $0.awaitCloseInvoked || $0.isClosed }
+            if !properlyClosed {
+                handleMissingAwaitClose(hook: onMissingAwaitClose)
             }
         }
     }

@@ -611,4 +611,71 @@ struct ThrowingChannelFlowTests {
 
         #expect(missingCount.withLock { $0 } == 0)
     }
+
+    @Test("ThrowingFlow.channelFlow(capacity: .rendezvous) delivers values, propagates errors, and cancels on downstream throw")
+    func throwingRendezvousPreset() async throws {
+        let failing = ThrowingFlow<Int>.channelFlow(capacity: .rendezvous) { scope in
+            _ = await scope.send(1)
+            _ = await scope.send(2)
+            throw BridgeError.failed(99)
+        }
+        let outcome = await collected(failing)
+        #expect(outcome.values == [1, 2])
+        #expect(outcome.error as? BridgeError == .failed(99))
+
+        let sendResult = Mutex<ChannelSendResult?>(nil)
+        let producerDone = Signal()
+        let busy = ThrowingFlow<Int>.channelFlow(capacity: .rendezvous) { scope in
+            _ = await scope.send(1)
+            let second = await scope.send(2)
+            sendResult.withLock { $0 = second }
+            producerDone.fire()
+        }
+        let task = Task {
+            try await busy.collect { _ in throw BridgeError.failed(55) }
+        }
+        defer { task.cancel() }
+
+        try #require(await task.returns(safetyNet: .seconds(5)), "downstream error held by rendezvous producer")
+        await #expect(throws: BridgeError.failed(55)) { try await task.value }
+        try #require(await producerDone.fires(safetyNet: .seconds(5)), "rendezvous producer was not woken")
+        #expect(sendResult.withLock { $0 } == .closed)
+    }
+
+    @Test("Seeded fuzz: ChannelCapacity presets preserve ordering and error delivery")
+    func seededFuzzChannelCapacityPresets() async throws {
+        let seed: UInt64 = 20_261_222
+        print("ChannelCapacity fuzz seed: \(seed)")
+        var rng = SplitMix64(state: seed)
+
+        for round in 0..<60 {
+            let count = Int.random(in: 0...25, using: &rng)
+            let shouldFail = Int.random(in: 0...3, using: &rng) == 0
+            let presetIndex = Int.random(in: 0...3, using: &rng)
+            let capacity: ChannelCapacity = switch presetIndex {
+            case 0: .rendezvous
+            case 1: .buffered(Int.random(in: 0...5, using: &rng))
+            case 2: .conflated
+            default: .unlimited
+            }
+
+            let flow = ThrowingFlow<Int>.channelFlow(capacity: capacity) { scope in
+                for index in 0..<count {
+                    _ = await scope.send(index)
+                }
+                if shouldFail {
+                    throw BridgeError.failed(round)
+                }
+            }
+            let outcome = await collected(flow)
+            #expect(outcome.values == outcome.values.sorted(), "order violated round \(round), seed \(seed)")
+            if presetIndex != 2 {
+                #expect(outcome.values == Array(0..<count), "lossless preset lost values round \(round), seed \(seed)")
+            }
+            #expect(
+                outcome.error as? BridgeError == (shouldFail ? .failed(round) : nil),
+                "error mismatch round \(round), seed \(seed)"
+            )
+        }
+    }
 }
