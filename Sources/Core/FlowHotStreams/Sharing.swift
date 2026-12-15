@@ -4,7 +4,7 @@ public import FlowSharedModels
 
 extension Flow where Element: Equatable {
     /// Converts this cold flow into a hot `StateFlow` with the given initial
-    /// value and sharing strategy.
+    /// value and sharing strategy, dropping consecutive equal values with `==`.
     ///
     /// The default strategy is `.whileSubscribed()` with a zero stop timeout,
     /// matching Kotlin's `WhileSubscribed()`: the upstream stops as soon as
@@ -19,7 +19,25 @@ extension Flow where Element: Equatable {
         strategy: SharingStrategy = .whileSubscribed(),
         clock: any Clock<Duration> = ContinuousClock()
     ) -> any StateFlow<Element> {
-        let state = MutableStateFlow(initialValue)
+        asStateFlow(
+            initialValue: initialValue,
+            strategy: strategy,
+            clock: clock,
+            isEquivalent: { $0 == $1 }
+        )
+    }
+}
+
+extension Flow {
+    /// Converts this cold flow into a hot `StateFlow` with the given initial
+    /// value, sharing strategy, and optional equivalence check.
+    public func asStateFlow(
+        initialValue: Element,
+        strategy: SharingStrategy = .whileSubscribed(),
+        clock: any Clock<Duration> = ContinuousClock(),
+        isEquivalent: @escaping @Sendable (Element, Element) -> Bool = { _, _ in false }
+    ) -> any StateFlow<Element> {
+        let state = MutableStateFlow(initialValue, isEquivalent: isEquivalent)
         let source = self
         // Holds the running upstream collection so `stop` can cancel it.
         // Without this the collection Task is orphaned and `whileSubscribed`
@@ -116,7 +134,7 @@ extension Flow {
 
 // MARK: - Internal coordinated wrappers
 
-private final class CoordinatedStateFlow<Element: Sendable & Equatable>: StateFlow, Sendable {
+private final class CoordinatedStateFlow<Element: Sendable>: StateFlow, Sendable {
     private let inner: MutableStateFlow<Element>
     private let coordinator: SharingCoordinator
     private let activated = Mutex(false)

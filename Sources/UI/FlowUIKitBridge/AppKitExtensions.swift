@@ -29,7 +29,7 @@ extension NSViewController {
     /// Collects a `StateFlow`, calling `action` on the main actor for each
     /// emitted value. Collection is tied to this view controller's `flowScope`
     /// and is cancelled when the view controller is deallocated.
-    public func collect<T: Sendable & Equatable>(
+    public func collect<T: Sendable>(
         _ stateFlow: any StateFlow<T>,
         action: @escaping @MainActor (T) -> Void
     ) {

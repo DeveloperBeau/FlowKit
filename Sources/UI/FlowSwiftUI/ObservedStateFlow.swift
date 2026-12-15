@@ -15,11 +15,12 @@ public import FlowHotStreams
 @available(iOS 17, macOS 14, tvOS 17, watchOS 10, visionOS 1, *)
 @Observable
 @MainActor
-public final class ObservedStateFlow<Element: Sendable & Equatable> {
+public final class ObservedStateFlow<Element: Sendable> {
     public private(set) var value: Element
 
     private let source: any StateFlow<Element>
     private let updatePolicy: UpdatePolicy
+    private let isEquivalent: (Element, Element) -> Bool
 
     @ObservationIgnored
     private var collectionTask: CancellingTask?
@@ -39,11 +40,21 @@ public final class ObservedStateFlow<Element: Sendable & Equatable> {
     public init(
         _ source: any StateFlow<Element>,
         initialValue: Element,
-        updatePolicy: UpdatePolicy = .immediate
+        updatePolicy: UpdatePolicy = .immediate,
+        isEquivalent: @escaping (Element, Element) -> Bool = { _, _ in false }
     ) {
         self.source = source
         self.value = initialValue
         self.updatePolicy = updatePolicy
+        self.isEquivalent = isEquivalent
+    }
+
+    public convenience init(
+        _ source: any StateFlow<Element>,
+        initialValue: Element,
+        updatePolicy: UpdatePolicy = .immediate
+    ) where Element: Equatable {
+        self.init(source, initialValue: initialValue, updatePolicy: updatePolicy, isEquivalent: { $0 == $1 })
     }
 
     public func start() {
@@ -66,7 +77,7 @@ public final class ObservedStateFlow<Element: Sendable & Equatable> {
     }
 
     private func applyUpdate(_ newValue: Element) {
-        guard isActive, newValue != value else { return }
+        guard isActive, !isEquivalent(newValue, value) else { return }
         switch updatePolicy {
         case .immediate:
             value = newValue

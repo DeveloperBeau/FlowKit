@@ -4,18 +4,20 @@ internal import FlowSharedModels
 /// A hot, observable value container with synchronous access, mirroring
 /// Kotlin's `MutableStateFlow`.
 ///
-/// `value` reads and writes synchronously from any thread — control surfaces
+/// `value` reads and writes synchronously from any thread so control surfaces
 /// (toggles, overrides) can mutate state without adopting `async` signatures.
 /// Collectors receive the current value on subscription and every distinct
-/// update after it; setting an equal value is a no-op.
+/// update after it. For `Equatable` elements, writing an equal value is a
+/// no-op by default. For non-`Equatable` elements, pass a custom `isEquivalent`
+/// predicate or accept every update.
 ///
 /// ## Ordering
 ///
 /// Updates are totally ordered by a lock: every collector observes updates in
 /// the global order they were applied, and a synchronous `value` read never
 /// observes a torn or stale-out-of-order value. Delivery to collectors is
-/// asynchronous — a set returns immediately; collectors catch up in order.
-public final class MutableStateFlow<Element: Sendable & Equatable>: StateFlow, Sendable {
+/// asynchronous so a set returns immediately and collectors catch up in order.
+public final class MutableStateFlow<Element: Sendable>: StateFlow, Sendable {
     private struct Storage {
         var value: Element
         /// Global update ordinal. Bumped under the lock on every distinct
@@ -39,13 +41,19 @@ public final class MutableStateFlow<Element: Sendable & Equatable>: StateFlow, S
     /// Values are enqueued while the lock is held, so pipeline order equals
     /// update order.
     private let pipeline: AsyncStream<Stamped>.Continuation
+    private let isEquivalent: @Sendable (Element, Element) -> Bool
 
-    public init(_ initialValue: Element) {
+    /// Creates a state flow seeded with `initialValue`, optionally deduplicating consecutive updates with `isEquivalent`.
+    public init(
+        _ initialValue: Element,
+        isEquivalent: @escaping @Sendable (Element, Element) -> Bool = { _, _ in false }
+    ) {
         let subscription = MulticastSubscription<Stamped>()
         let (stream, continuation) = AsyncStream<Stamped>.makeStream()
         self.storage = Mutex(Storage(value: initialValue))
         self.subscription = subscription
         self.pipeline = continuation
+        self.isEquivalent = isEquivalent
         // A single drainer task preserves the global update order for every
         // subscriber. It holds the subscription, not self, so the state flow
         // can deinit; finishing the pipeline ends the task.
@@ -55,6 +63,11 @@ public final class MutableStateFlow<Element: Sendable & Equatable>: StateFlow, S
             }
             await subscription.finishAll()
         }
+    }
+
+    /// Creates a state flow seeded with `initialValue` that drops consecutive equal values using `==`.
+    public convenience init(_ initialValue: Element) where Element: Equatable {
+        self.init(initialValue, isEquivalent: { $0 == $1 })
     }
 
     deinit {
@@ -110,10 +123,10 @@ public final class MutableStateFlow<Element: Sendable & Equatable>: StateFlow, S
     }
 
     /// Sets `newValue` as the current value. Equivalent to writing `value`;
-    /// a no-op when `newValue` equals the current value.
+    /// a no-op when `isEquivalent(newValue, value)` is true.
     public func send(_ newValue: Element) {
         storage.withLock { state in
-            guard !state.isClosed, newValue != state.value else { return }
+            guard !state.isClosed, !isEquivalent(newValue, state.value) else { return }
             state.value = newValue
             state.seq += 1
             pipeline.yield(Stamped(seq: state.seq, value: newValue))
@@ -243,6 +256,31 @@ extension MutableStateFlow {
         mutate(transform).next
     }
 
+    /// CAS loop shared by the update family: `transform` runs outside the
+    /// lock and is retried until the swap applies against an unchanged ordinal.
+    private func mutate(_ transform: (Element) -> Element) -> (previous: Element, next: Element) {
+        while true {
+            let (seq, current, isClosed) = storage.withLock { ($0.seq, $0.value, $0.isClosed) }
+            // A closed flow can never apply the swap, so do not retry.
+            guard !isClosed else { return (current, current) }
+            let next = transform(current)
+            let applied = storage.withLock { state -> Bool in
+                guard state.seq == seq else { return false }
+                guard !state.isClosed else { return true }
+                guard !isEquivalent(next, state.value) else { return true }
+                state.value = next
+                state.seq += 1
+                pipeline.yield(Stamped(seq: state.seq, value: next))
+                return true
+            }
+            if applied {
+                return (current, next)
+            }
+        }
+    }
+}
+
+extension MutableStateFlow where Element: Equatable {
     /// Sets `newValue` only if the current value equals `expected`. Returns
     /// whether the swap happened. A closed flow accepts no new value, so the
     /// result is then `false` unless `newValue` is already the current value.
@@ -256,20 +294,6 @@ extension MutableStateFlow {
             state.seq += 1
             pipeline.yield(Stamped(seq: state.seq, value: newValue))
             return true
-        }
-    }
-
-    /// CAS loop shared by the update family: `transform` runs outside the
-    /// lock and is retried until the swap applies against an unchanged value.
-    private func mutate(_ transform: (Element) -> Element) -> (previous: Element, next: Element) {
-        while true {
-            let (current, isClosed) = storage.withLock { ($0.value, $0.isClosed) }
-            // A closed flow can never apply the swap, so do not retry.
-            guard !isClosed else { return (current, current) }
-            let next = transform(current)
-            if compareAndSet(expected: current, newValue: next) {
-                return (current, next)
-            }
         }
     }
 }
