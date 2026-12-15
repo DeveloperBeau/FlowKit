@@ -44,7 +44,10 @@ struct SharedFlowBackpressureTests {
         for value in 1...1000 { await shared.emit(value) }
         await gate.open()
 
-        await received.wait { $0.last == 1000 }
+        try #require(
+            await received.records(safetyNet: .seconds(5)) { $0.last == 1000 },
+            "slow subscriber never received newest value 1000"
+        )
         let final = received.elements
         #expect(final.last == 1000, "dropOldest must keep the newest value")
         #expect(final.count <= 2, "a cap-1 subscriber buffer must conflate a flood of 1000, not deliver them all")
@@ -71,7 +74,10 @@ struct SharedFlowBackpressureTests {
         await gate.open()
 
         // Wait for the first drained value to land.
-        await received.wait(atLeast: 1)
+        try #require(
+            await received.records(atLeast: 1, safetyNet: .seconds(5)),
+            "slow subscriber never received a drained value"
+        )
         let final = received.elements
         #expect(!final.contains(1000), "dropLatest must shed the newest values when the buffer is full")
         #expect(final.count <= 2, "a cap-1 subscriber buffer must not deliver all 1000")
@@ -90,7 +96,10 @@ struct SharedFlowBackpressureTests {
         try await shared.waitForSubscribers(1)
 
         for value in 1...100 { await shared.emit(value) }
-        await received.wait(atLeast: 100)
+        try #require(
+            await received.records(atLeast: 100, safetyNet: .seconds(5)),
+            "subscriber never received all 100 emitted values"
+        )
         #expect(received.elements == Array(1...100), "the default policy must not drop or reorder")
 
         collecting.cancel()

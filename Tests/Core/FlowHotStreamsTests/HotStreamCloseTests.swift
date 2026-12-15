@@ -71,7 +71,10 @@ struct MutableSharedFlowCloseTests {
         try await flow.waitForSubscribers(1)
 
         await flow.emit(1)
-        await collector.received.wait(atLeast: 1)
+        try #require(
+            await collector.received.records(atLeast: 1, safetyNet: .seconds(5)),
+            "collector never received emitted value"
+        )
 
         #expect(!(await collector.returned.firesWithinHops()), "collector returned without a close")
     }
@@ -86,7 +89,10 @@ struct MutableSharedFlowCloseTests {
         await flow.emit(1)
         await flow.emit(2)
         await flow.emit(3)
-        await collector.received.wait(atLeast: 1)
+        try #require(
+            await collector.received.records(atLeast: 1, safetyNet: .seconds(5)),
+            "slow collector never received first value"
+        )
         await flow.close()
 
         #expect(!(await collector.returned.firesWithinHops()), "collector returned before it drained")
@@ -133,7 +139,10 @@ struct MutableSharedFlowCloseTests {
         let collector = RunningCollector(flow.asFlow()) { _ in await gate.wait() }
         try await flow.waitForSubscribers(1)
         await flow.emit(1)
-        await collector.received.wait(atLeast: 1)
+        try #require(
+            await collector.received.records(atLeast: 1, safetyNet: .seconds(5)),
+            "collector never received initial value"
+        )
         await flow.close()
 
         await flow.emit(2)
@@ -152,7 +161,10 @@ struct MutableSharedFlowCloseTests {
         let collector = RunningCollector(flow.asFlow()) { _ in await gate.wait() }
         try await flow.waitForSubscribers(1)
         #expect(flow.tryEmit(1), "an open flow accepts the value")
-        await collector.received.wait(atLeast: 1)
+        try #require(
+            await collector.received.records(atLeast: 1, safetyNet: .seconds(5)),
+            "collector never received initial value"
+        )
         await flow.close()
 
         #expect(!flow.tryEmit(2), "a closed flow must refuse the value")
@@ -372,8 +384,14 @@ struct MutableStateFlowCloseTests {
         let first = RunningCollector(flow.asFlow())
         let second = RunningCollector(flow.asFlow())
         try await flow.waitForSubscribers(2)
-        await first.received.wait(atLeast: 1)
-        await second.received.wait(atLeast: 1)
+        try #require(
+            await first.received.records(atLeast: 1, safetyNet: .seconds(5)),
+            "first collector never received initial value"
+        )
+        try #require(
+            await second.received.records(atLeast: 1, safetyNet: .seconds(5)),
+            "second collector never received initial value"
+        )
 
         flow.value = 1
         flow.value = 2
@@ -391,7 +409,10 @@ struct MutableStateFlowCloseTests {
         let flow = MutableStateFlow(0)
         let collector = RunningCollector(flow.asFlow())
         defer { collector.cancel() }
-        await collector.received.wait(atLeast: 1)
+        try #require(
+            await collector.received.records(atLeast: 1, safetyNet: .seconds(5)),
+            "collector never received initial value"
+        )
 
         #expect(!(await collector.returned.firesWithinHops()), "collector returned without a close")
     }
@@ -401,7 +422,10 @@ struct MutableStateFlowCloseTests {
         let flow = MutableStateFlow(0)
         let gate = Signal()
         let collector = RunningCollector(flow.asFlow()) { _ in await gate.wait() }
-        await collector.received.wait(atLeast: 1)
+        try #require(
+            await collector.received.records(atLeast: 1, safetyNet: .seconds(5)),
+            "slow collector never received initial value"
+        )
 
         flow.value = 1
         flow.value = 2
@@ -428,10 +452,13 @@ struct MutableStateFlowCloseTests {
     }
 
     @Test("closing twice is harmless")
-    func closeIsIdempotent() async {
+    func closeIsIdempotent() async throws {
         let flow = MutableStateFlow(0)
         let collector = RunningCollector(flow.asFlow())
-        await collector.received.wait(atLeast: 1)
+        try #require(
+            await collector.received.records(atLeast: 1, safetyNet: .seconds(5)),
+            "collector never received initial value"
+        )
 
         flow.close()
         flow.close()
@@ -444,12 +471,15 @@ struct MutableStateFlowCloseTests {
     }
 
     @Test("writes after close change nothing and deliver nothing")
-    func writesAfterCloseAreIgnored() async {
+    func writesAfterCloseAreIgnored() async throws {
         let flow = MutableStateFlow(1)
         let gate = Signal()
         // Held inside its action, so it is still collecting when the late writes run.
         let collector = RunningCollector(flow.asFlow()) { _ in await gate.wait() }
-        await collector.received.wait(atLeast: 1)
+        try #require(
+            await collector.received.records(atLeast: 1, safetyNet: .seconds(5)),
+            "collector never received initial value"
+        )
         flow.close()
 
         flow.value = 2
@@ -500,7 +530,10 @@ struct MutableStateFlowCloseTests {
         let gate = Signal()
         let collector = RunningCollector(flow.asFlow()) { _ in await gate.wait() }
         defer { gate.fire() }
-        await collector.received.wait(atLeast: 1)
+        try #require(
+            await collector.received.records(atLeast: 1, safetyNet: .seconds(5)),
+            "collector never received initial value"
+        )
         let emptied = Signal()
         let waiter = Task {
             try await flow.waitForSubscribers(atMost: 0)
@@ -516,11 +549,14 @@ struct MutableStateFlowCloseTests {
     }
 
     @Test("close reaches collectors of the read-only view, and the view still reads the last value")
-    func closeCompletesReadOnlyViewCollectors() async {
+    func closeCompletesReadOnlyViewCollectors() async throws {
         let flow = MutableStateFlow(0)
         let view = flow.asStateFlow()
         let collector = RunningCollector(view.asFlow())
-        await collector.received.wait(atLeast: 1)
+        try #require(
+            await collector.received.records(atLeast: 1, safetyNet: .seconds(5)),
+            "view collector never received initial value"
+        )
         flow.value = 9
 
         flow.close()
@@ -536,7 +572,10 @@ struct MutableStateFlowCloseTests {
         let cancelled = RunningCollector(flow.asFlow())
         let kept = RunningCollector(flow.asFlow())
         try await flow.waitForSubscribers(2)
-        await kept.received.wait(atLeast: 1)
+        try #require(
+            await kept.received.records(atLeast: 1, safetyNet: .seconds(5)),
+            "kept collector never received initial value"
+        )
         cancelled.cancel()
         try await flow.waitForSubscribers(atMost: 1)
         flow.value = 1
@@ -551,7 +590,12 @@ struct MutableStateFlowCloseTests {
     func concurrentWritersAndClosers() async throws {
         let flow = MutableStateFlow(0)
         let collectors = (0..<4).map { _ in RunningCollector(flow.asFlow()) }
-        for collector in collectors { await collector.received.wait(atLeast: 1) }
+        for (index, collector) in collectors.enumerated() {
+            try #require(
+                await collector.received.records(atLeast: 1, safetyNet: .seconds(5)),
+                "collector \(index) never received initial value"
+            )
+        }
 
         await withTaskGroup(of: Void.self) { group in
             for _ in 0..<4 {
@@ -586,7 +630,12 @@ struct MutableStateFlowCloseTests {
             let ignoredCount = Int.random(in: 0...3, using: &generator)
             let flow = MutableStateFlow(0)
             let collectors = (0..<collectorCount).map { _ in RunningCollector(flow.asFlow()) }
-            for collector in collectors { await collector.received.wait(atLeast: 1) }
+            for (index, collector) in collectors.enumerated() {
+                try #require(
+                    await collector.received.records(atLeast: 1, safetyNet: .seconds(5)),
+                    "collector \(index) never received initial value"
+                )
+            }
 
             for value in 0..<updateCount { flow.value = value + 1 }
             flow.close()

@@ -31,10 +31,10 @@ struct StateFlowSubscriptionCountTests {
                 upstreamDelivered.fire()
             }
         }
-        await upstreamActive.wait()
+        try #require(await upstreamActive.fires(safetyNet: .seconds(5)), "upstream collection task never became active")
         try await upstreamValues.waitForSubscribers(1)
         await upstreamValues.emit(7)
-        await upstreamDelivered.wait()
+        try #require(await upstreamDelivered.fires(safetyNet: .seconds(5)), "upstream value was never delivered to state")
         #expect(state.value == 7, "upstream flows into the state while subscribed")
 
         let second = Task { await state.asFlow().collect { _ in } }
@@ -110,7 +110,10 @@ struct StateFlowSubscriptionCountTests {
         // An anchor subscriber attached before the storm and detached after
         // it makes exactly one 0 -> N -> 0 crossing deterministic.
         let anchor = Task { await state.asFlow().collect { _ in } }
-        await events.wait(atLeast: 1)
+        try #require(
+            await events.records(atLeast: 1, safetyNet: .seconds(5)),
+            "supervisor never recorded start for anchor subscriber"
+        )
         #expect(events.elements == ["start"], "the anchor's attach is the only crossing so far")
 
         try await withThrowingTaskGroup(of: Void.self) { group in
@@ -132,7 +135,10 @@ struct StateFlowSubscriptionCountTests {
         try await state.waitForSubscribers(atMost: 0)
         #expect(await state.subscriptionCount == 0, "the storm must fully unwind")
 
-        await events.wait(atLeast: 2)
+        try #require(
+            await events.records(atLeast: 2, safetyNet: .seconds(5)),
+            "supervisor never recorded stop after anchor detached"
+        )
         supervisor.cancel()
         await supervisor.value
         #expect(events.elements == ["start", "stop"],

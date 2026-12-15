@@ -40,4 +40,19 @@ extension Recorder {
         waiter.cancel()
         return didReach
     }
+
+    /// Whether `condition` holds for the recorded elements within a wall-clock safety net.
+    package func records(
+        safetyNet: Duration = .seconds(30),
+        until condition: @escaping @Sendable ([Element]) -> Bool
+    ) async -> Bool {
+        let reached = Signal()
+        let waiter = Task {
+            await wait(until: condition)
+            reached.fire()
+        }
+        let didReach = await reached.fires(safetyNet: safetyNet)
+        waiter.cancel()
+        return didReach
+    }
 }

@@ -38,7 +38,7 @@ struct ReadOnlyViewTests {
     }
 
     @Test("state view subscribers converge on the final value under a send storm")
-    func stateViewSendStorm() async {
+    func stateViewSendStorm() async throws {
         let source = MutableStateFlow(0)
         let view = source.asStateFlow()
 
@@ -52,8 +52,8 @@ struct ReadOnlyViewTests {
         }
         // Both subscribers observe the seed before the storm so neither races
         // its own subscription against the sends.
-        await latestA.wait(atLeast: 1)
-        await latestB.wait(atLeast: 1)
+        try #require(await latestA.records(atLeast: 1, safetyNet: .seconds(5)), "subscriber A never observed the seed value")
+        try #require(await latestB.records(atLeast: 1, safetyNet: .seconds(5)), "subscriber B never observed the seed value")
 
         await withTaskGroup(of: Void.self) { group in
             for value in 1...100 {
@@ -63,8 +63,8 @@ struct ReadOnlyViewTests {
         // Deterministic final value after the storm quiesces.
         source.send(-1)
 
-        await latestA.wait { $0.last == -1 }
-        await latestB.wait { $0.last == -1 }
+        try #require(await latestA.records(safetyNet: .seconds(5)) { $0.last == -1 }, "subscriber A never converged on -1")
+        try #require(await latestB.records(safetyNet: .seconds(5)) { $0.last == -1 }, "subscriber B never converged on -1")
         #expect(latestA.last == -1)
         #expect(latestB.last == -1)
         #expect(view.value == -1)

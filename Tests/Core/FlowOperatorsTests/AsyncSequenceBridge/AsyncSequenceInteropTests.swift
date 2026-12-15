@@ -52,7 +52,7 @@ struct AsyncSequenceInteropTests {
             try await tester.expectValue(1)
         }
         // TestScope cancelled the collection; the stream must see termination.
-        await terminated.wait()
+        try #require(await terminated.fires(safetyNet: .seconds(5)), "bridged AsyncStream never terminated after cancellation")
         #expect(terminated.hasFired)
     }
 

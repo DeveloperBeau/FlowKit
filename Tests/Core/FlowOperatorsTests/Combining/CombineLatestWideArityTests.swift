@@ -173,7 +173,7 @@ struct CombineLatestWideArityTests {
         }
 
         let expected = Array(repeating: perSourceFinal, count: 6)
-        await emissions.wait { $0.last == expected }
+        try #require(await emissions.records(safetyNet: .seconds(5)) { $0.last == expected }, "combineLatest never converged on final source values")
         #expect(emissions.last == expected, "the last emission of every source must survive the storm")
 
         // No duplicate emissions after quiescence.

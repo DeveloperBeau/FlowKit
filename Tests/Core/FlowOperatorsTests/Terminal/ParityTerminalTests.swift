@@ -144,7 +144,7 @@ struct EmitAllTests {
 
         await inner.emit(1)
         await inner.emit(2)
-        await received.wait(atLeast: 2)
+        try #require(await received.records(atLeast: 2, safetyNet: .seconds(5)), "outer flow never received both inner values")
 
         subscriber.cancel()
         // The cancelled subscriber must detach from the inner flow; emissions

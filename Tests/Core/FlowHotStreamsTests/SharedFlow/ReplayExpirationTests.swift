@@ -52,7 +52,7 @@ struct ReplayExpirationCoordinatorTests {
         #expect(resets.count == 0, "the replay must survive until replayExpiration elapses")
 
         await clock.advance(by: .seconds(1))
-        await resets.wait(atLeast: 1)
+        try #require(await resets.records(atLeast: 1, safetyNet: .seconds(5)), "replay was never reset after expiration")
         #expect(resets.count == 1)
         await coordinator.deactivate()
     }
@@ -130,13 +130,13 @@ struct ReplayExpirationCoordinatorTests {
         try #require(await clock.registersSleepers(2), "the two expiration sleeps")
 
         await clock.advance(by: .seconds(2))
-        await resets.wait(atLeast: 1)
+        try #require(await resets.records(atLeast: 1, safetyNet: .seconds(5)), "replay was never reset after expiration")
         await settle()
         #expect(resets.count == 1, "the replay expires 2 s after the last subscriber left")
         #expect(!stopped.hasFired, "the upstream keeps running until stopTimeout")
 
         await clock.advance(by: .seconds(3))
-        await stopped.wait()
+        try #require(await stopped.fires(safetyNet: .seconds(5)), "upstream never stopped after stopTimeout")
         #expect(resets.count == 1, "the stop must not reset the replay a second time")
         await coordinator.deactivate()
     }
@@ -156,13 +156,13 @@ struct ReplayExpirationCoordinatorTests {
         try #require(await clock.registersSleepers(2), "the two expiration sleeps")
 
         await clock.advance(by: .seconds(2))
-        await stopped.wait()
+        try #require(await stopped.fires(safetyNet: .seconds(5)), "upstream never stopped after stopTimeout")
         await settle()
         #expect(resets.count == 0, "the replay outlives the upstream until replayExpiration")
 
         // Counted from the last unsubscribe, not from the stop: 3 s more, not 5.
         await clock.advance(by: .seconds(3))
-        await resets.wait(atLeast: 1)
+        try #require(await resets.records(atLeast: 1, safetyNet: .seconds(5)), "replay was never reset after expiration")
         #expect(resets.count == 1)
         await coordinator.deactivate()
     }
@@ -192,7 +192,10 @@ struct ReplayExpirationCoordinatorTests {
             await settle()
             #expect(resets.count == cycle - 1, "cycle \(cycle) reset before its fresh expiration")
             await clock.advance(by: .seconds(1))
-            await resets.wait(atLeast: cycle)
+            try #require(
+                await resets.records(atLeast: cycle, safetyNet: .seconds(5)),
+                "cycle \(cycle) replay reset never ran"
+            )
             #expect(resets.count == cycle, "cycle \(cycle) did not reset after its expiration")
         }
         await coordinator.deactivate()
@@ -258,7 +261,7 @@ private final class NumberedUpstream: Sendable {
 }
 
 /// Collects the first value of `flow` and returns it.
-private func firstValue(of flow: Flow<Int>) async -> Int? {
+private func firstValue(of flow: Flow<Int>) async throws -> Int? {
     let first = Mutex<Int?>(nil)
     let received = Signal()
     let task = Task {
@@ -267,7 +270,8 @@ private func firstValue(of flow: Flow<Int>) async -> Int? {
             received.fire()
         }
     }
-    await received.wait()
+    defer { task.cancel() }
+    try #require(await received.fires(safetyNet: .seconds(5)), "firstValue never received an element")
     task.cancel()
     await task.value
     return first.withLock { $0 }
@@ -276,16 +280,16 @@ private func firstValue(of flow: Flow<Int>) async -> Int? {
 @Suite("asSharedFlow replay expiration")
 struct ReplayExpirationSharedFlowTests {
     @Test("zero replayExpiration: a subscriber arriving right after the last one left sees no stale value")
-    func zeroExpirationNoStaleValue() async {
+    func zeroExpirationNoStaleValue() async throws {
         let upstream = NumberedUpstream()
         let shared = upstream.flow().asSharedFlow(
             replay: 1, strategy: .whileSubscribed(stopTimeout: .zero, replayExpiration: .zero),
             clock: TestClock()
         )
-        #expect(await firstValue(of: shared.asFlow()) == 1)
+        #expect(try await firstValue(of: shared.asFlow()) == 1)
         // Back to back with the first subscriber's exit.
-        #expect(await firstValue(of: shared.asFlow()) == 2, "the second subscriber received the stale replay")
-        #expect(await firstValue(of: shared.asFlow()) == 3, "the third subscriber received the stale replay")
+        #expect(try await firstValue(of: shared.asFlow()) == 2, "the second subscriber received the stale replay")
+        #expect(try await firstValue(of: shared.asFlow()) == 3, "the third subscriber received the stale replay")
     }
 
     @Test("zero replayExpiration with a running upstream: a returning subscriber sees no stale value")
@@ -297,7 +301,10 @@ struct ReplayExpirationSharedFlowTests {
             clock: clock
         )
         let first = Task { await shared.asFlow().collect { _ in } }
-        await upstream.emitted.wait(atLeast: 1)
+        try #require(
+            await upstream.emitted.records(atLeast: 1, safetyNet: .seconds(5)),
+            "upstream never emitted initial value"
+        )
         first.cancel()
         await first.value
         try #require(await clock.registersSleepers(1), "the expiration sleep after the first subscriber left")
@@ -320,10 +327,10 @@ struct ReplayExpirationSharedFlowTests {
             replay: 1, strategy: .whileSubscribed(stopTimeout: .zero, replayExpiration: .seconds(5)),
             clock: clock
         )
-        #expect(await firstValue(of: shared.asFlow()) == 1)
+        #expect(try await firstValue(of: shared.asFlow()) == 1)
         try #require(await clock.registersSleepers(1), "the replay expiration sleep")
         await clock.advance(by: .seconds(4))
-        #expect(await firstValue(of: shared.asFlow()) == 1, "the replay must survive inside the expiration")
+        #expect(try await firstValue(of: shared.asFlow()) == 1, "the replay must survive inside the expiration")
     }
 
     @Test("a returning subscriber gets the replay before the restarted upstream's first value")
@@ -398,12 +405,12 @@ struct ReplayExpirationSharedFlowTests {
             replay: 1, strategy: .whileSubscribed(stopTimeout: .zero, replayExpiration: .seconds(5)),
             clock: clock
         )
-        #expect(await firstValue(of: shared.asFlow()) == 1)
+        #expect(try await firstValue(of: shared.asFlow()) == 1)
         try #require(await clock.registersSleepers(1), "the replay expiration sleep")
         await clock.advance(by: .seconds(5))
         try #require(await clock.registersNoSleepers(), "the sleep teardown after the expiration elapsed")
         await settle()
-        #expect(await firstValue(of: shared.asFlow()) == 2, "the expired replay was delivered")
+        #expect(try await firstValue(of: shared.asFlow()) == 2, "the expired replay was delivered")
     }
 
     @Test("asStateFlow keeps its value after replayExpiration: a state flow always has a value")
@@ -416,7 +423,10 @@ struct ReplayExpirationSharedFlowTests {
             clock: clock
         )
         let subscriber = Task { await state.asFlow().collect { _ in } }
-        await upstream.emitted.wait(atLeast: 1)
+        try #require(
+            await upstream.emitted.records(atLeast: 1, safetyNet: .seconds(5)),
+            "upstream never emitted initial value"
+        )
         subscriber.cancel()
         await subscriber.value
         await settle()
@@ -456,14 +466,14 @@ private final class LateEmitUpstream: Sendable {
 @Suite("asSharedFlow emit after stop")
 struct EmitAfterStopTests {
     @Test("zero replayExpiration: an emit in flight when the upstream stops cannot refill the replay")
-    func lateEmitDoesNotSurviveReset() async {
+    func lateEmitDoesNotSurviveReset() async throws {
         let upstream = LateEmitUpstream()
         let shared = upstream.flow().asSharedFlow(
             replay: 1, strategy: .whileSubscribed(stopTimeout: .zero, replayExpiration: .zero),
             clock: TestClock()
         )
         let first = Task { await shared.asFlow().collect { _ in } }
-        await upstream.firstEmitted.wait()
+        try #require(await upstream.firstEmitted.fires(safetyNet: .seconds(5)), "upstream never emitted first value")
         first.cancel()
         // Without the fix the last subscriber leaves at once. With it the
         // departure waits for the stopped upstream, so the timeout lets the
@@ -476,8 +486,8 @@ struct EmitAfterStopTests {
             group.cancelAll()
         }
         upstream.gate.fire()
-        await upstream.lateEmitDone.wait()
+        try #require(await upstream.lateEmitDone.fires(safetyNet: .seconds(5)), "upstream late emit never completed")
         await first.value
-        #expect(await firstValue(of: shared.asFlow()) == 2, "the late emit left a stale value in the replay")
+        #expect(try await firstValue(of: shared.asFlow()) == 2, "the late emit left a stale value in the replay")
     }
 }

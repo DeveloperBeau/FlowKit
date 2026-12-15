@@ -136,7 +136,7 @@ struct FlowRecorderTests {
             started.fire()
             return await recorder.values(atLeast: 5)
         }
-        await started.wait()
+        try #require(await started.fires(safetyNet: .seconds(5)), "the waiter never started")
         waiter.cancel()
         let partial = try await bounded("wait for the cancelled waiter") { await waiter.value }
         #expect(partial == [1])
@@ -229,7 +229,7 @@ struct FlowRecorderTests {
             started.fire()
             return await recorder.values(atLeast: 2)
         }
-        await started.wait()
+        try #require(await started.fires(safetyNet: .seconds(5)), "the waiter never started")
         #expect(teardowns.count == 0)
 
         recorder.cancel()

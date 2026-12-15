@@ -236,17 +236,17 @@ struct CollectedStateTests {
 @MainActor
 struct ObservedStateFlowDeinitTests {
     @Test("deinit cancels collection task")
-    func deinitCancels() async {
+    func deinitCancels() async throws {
         guard #available(iOS 17, macOS 14, tvOS 17, watchOS 10, visionOS 1, *) else { return }
         let probe = CancellationProbe()
         do {
             let observed = ObservedStateFlow(probe, initialValue: 0)
             observed.start()
-            await probe.started.wait()
+            try #require(await probe.started.fires(safetyNet: .seconds(5)), "collection never started")
             #expect(probe.started.hasFired)
             // observed goes out of scope here, so releasing it must cancel the task
         }
-        await probe.cancelled.wait()
+        try #require(await probe.cancelled.fires(safetyNet: .seconds(5)), "deinit never cancelled collection")
         #expect(probe.cancelled.hasFired)
     }
 }

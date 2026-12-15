@@ -122,7 +122,7 @@ struct TestClockSleeperWaiterTests {
             started.fire()
             try await clock.waitForSleepers(1)
         }
-        await started.wait()
+        try #require(await started.fires(safetyNet: .seconds(5)), "the waiter never started")
         waiter.cancel()
         guard let result = await outcome(of: waiter, "the cancelled waiter") else { return }
         #expect(throws: CancellationError.self) { try result.get() }

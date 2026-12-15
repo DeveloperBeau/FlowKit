@@ -19,7 +19,7 @@ struct FlowScopeTests {
     }
 
     @Test("cancel cancels all running tasks")
-    func cancelCancelsTasks() async {
+    func cancelCancelsTasks() async throws {
         let scope = FlowScope()
         let wasCancelled = Signal()
         let started = Signal()
@@ -31,7 +31,7 @@ struct FlowScopeTests {
         }
 
         // Cancel a running task, not a not-yet-started one.
-        await started.wait()
+        try #require(await started.fires(safetyNet: .seconds(5)), "launched task never started")
 
         scope.cancel()
         await task.value
@@ -65,7 +65,7 @@ struct FlowScopeTests {
     }
 
     @Test("deinit cancels pending tasks")
-    func deinitCancels() async {
+    func deinitCancels() async throws {
         let wasCancelled = Signal()
         let started = Signal()
 
@@ -77,11 +77,11 @@ struct FlowScopeTests {
                 wasCancelled.fire()
             }
             // Ensure the task is running before the scope deinits.
-            await started.wait()
+            try #require(await started.fires(safetyNet: .seconds(5)), "launched task never started before scope deinit")
         }
 
         // The scope is gone; its deinit must have cancelled the parked task.
-        await wasCancelled.wait()
+        try #require(await wasCancelled.fires(safetyNet: .seconds(5)), "deinit never cancelled parked task")
         #expect(wasCancelled.hasFired)
     }
 }

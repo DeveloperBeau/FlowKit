@@ -39,8 +39,14 @@ struct SharedFlowTryEmitTests {
 
         publish(1...10_000, into: shared)
 
-        await first.wait(atLeast: 10_000)
-        await second.wait(atLeast: 10_000)
+        try #require(
+            await first.records(atLeast: 10_000, safetyNet: .seconds(5)),
+            "first subscriber never received 10,000 values"
+        )
+        try #require(
+            await second.records(atLeast: 10_000, safetyNet: .seconds(5)),
+            "second subscriber never received 10,000 values"
+        )
         #expect(first.elements == Array(1...10_000))
         #expect(second.elements == Array(1...10_000))
 
@@ -62,7 +68,10 @@ struct SharedFlowTryEmitTests {
         try await shared.waitForSubscribers(1)
         shared.tryEmit(2)
 
-        await received.wait(atLeast: 1)
+        try #require(
+            await received.records(atLeast: 1, safetyNet: .seconds(5)),
+            "subscriber never received emitted value 2"
+        )
         #expect(received.elements == [2], "the value sent before the subscriber attached must not arrive")
 
         collecting.cancel()
@@ -80,10 +89,16 @@ struct SharedFlowTryEmitTests {
         let received = Recorder<Int>()
         let collecting = Task { await shared.asFlow().collect { received.record($0) } }
         // The replay reaches the new subscriber before the next value is sent.
-        await received.wait(atLeast: 1)
+        try #require(
+            await received.records(atLeast: 1, safetyNet: .seconds(5)),
+            "late subscriber never received replayed value"
+        )
         shared.tryEmit(3)
 
-        await received.wait(atLeast: 2)
+        try #require(
+            await received.records(atLeast: 2, safetyNet: .seconds(5)),
+            "late subscriber never received live value after replay"
+        )
         #expect(received.elements == [2, 3])
 
         collecting.cancel()
@@ -121,7 +136,10 @@ struct SharedFlowTryEmitTests {
         publish(1...1000, into: shared)
         release.fire()
 
-        await received.wait { $0.last == 1000 }
+        try #require(
+            await received.records(safetyNet: .seconds(5)) { $0.last == 1000 },
+            "slow subscriber never received newest value 1000"
+        )
         let final = received.elements
         #expect(final.last == 1000, "dropOldest must keep the newest value")
         #expect(final.count <= 2, "a buffer of one must not deliver the whole burst")
@@ -147,7 +165,10 @@ struct SharedFlowTryEmitTests {
         #expect(shared.tryEmit(1000), "a value shed for one slow subscriber is still accepted by the flow")
         release.fire()
 
-        await received.wait(atLeast: 1)
+        try #require(
+            await received.records(atLeast: 1, safetyNet: .seconds(5)),
+            "slow subscriber never received first value"
+        )
         let final = received.elements
         #expect(!final.contains(1000), "dropLatest must shed the newest value when the buffer is full")
         #expect(final.count <= 2, "a buffer of one must not deliver the whole burst")
@@ -174,8 +195,14 @@ struct SharedFlowTryEmitTests {
             }
         }
 
-        await finishedThreads.wait(atLeast: threadCount)
-        await received.wait(atLeast: threadCount * perThread)
+        try #require(
+            await finishedThreads.records(atLeast: threadCount, safetyNet: .seconds(5)),
+            "not all publisher threads finished"
+        )
+        try #require(
+            await received.records(atLeast: threadCount * perThread, safetyNet: .seconds(5)),
+            "subscriber never received all \(threadCount * perThread) values"
+        )
         let all = received.elements
         #expect(all.count == 16_000)
         #expect(Set(all).count == 16_000, "no value may arrive twice")
@@ -212,7 +239,10 @@ struct SharedFlowTryEmitTests {
         let collecting = Task { await shared.asFlow().collect { received.record($0) } }
         try await shared.waitForSubscribers(1)
         shared.tryEmit(1)
-        await received.wait(atLeast: 1)
+        try #require(
+            await received.records(atLeast: 1, safetyNet: .seconds(5)),
+            "subscriber never received value 1"
+        )
 
         collecting.cancel()
         await collecting.value
@@ -235,7 +265,10 @@ struct SharedFlowTryEmitTests {
 
         let received = Recorder<[UInt8]>()
         let collecting = Task { await shared.asFlow().collect { received.record($0) } }
-        await received.wait(atLeast: 2)
+        try #require(
+            await received.records(atLeast: 2, safetyNet: .seconds(5)),
+            "subscriber never received both empty and huge elements"
+        )
         let elements = received.elements
         try #require(elements.count == 2)
         #expect(elements[0].isEmpty)
@@ -261,7 +294,10 @@ struct SharedFlowTryEmitTests {
             shared.tryEmit(3)
             shared.tryEmit(-1)
 
-            await received.wait { $0.last == -1 }
+            try #require(
+                await received.records(safetyNet: .seconds(5)) { $0.last == -1 },
+                "round \(round): subscriber never received sentinel -1"
+            )
             #expect(received.elements == [1, 2, 3, -1], "round \(round)")
 
             collecting.cancel()
@@ -295,7 +331,10 @@ struct SharedFlowTryEmitTests {
             shared.tryEmit(-1)
             sent.append(-1)
 
-            await received.wait { $0.last == -1 }
+            try #require(
+                await received.records(safetyNet: .seconds(5)) { $0.last == -1 },
+                "round \(round): subscriber never received sentinel -1"
+            )
             #expect(received.elements == sent, "round \(round): replay \(replay), count \(count)")
             #expect(await shared.replayCache == Array(sent.suffix(replay)), "round \(round): replay \(replay), count \(count)")
 
@@ -303,9 +342,15 @@ struct SharedFlowTryEmitTests {
             let lateCollecting = Task { await shared.asFlow().collect { late.record($0) } }
             try await shared.waitForSubscribers(2)
             // The replay reaches the late subscriber before the next value is sent.
-            await late.wait(atLeast: min(replay, sent.count))
+            try #require(
+                await late.records(atLeast: min(replay, sent.count), safetyNet: .seconds(5)),
+                "round \(round): late subscriber never received replay"
+            )
             shared.tryEmit(-2)
-            await late.wait { $0.last == -2 }
+            try #require(
+                await late.records(safetyNet: .seconds(5)) { $0.last == -2 },
+                "round \(round): late subscriber never received sentinel -2"
+            )
             #expect(late.elements == Array(sent.suffix(replay)) + [-2], "round \(round): late subscriber")
 
             collecting.cancel()

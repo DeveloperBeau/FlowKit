@@ -30,7 +30,7 @@ struct AsyncStreamBridgeTests {
     }
 
     @Test("asAsyncStream cancels collection when the stream is cancelled")
-    func cancelsOnStreamCancellation() async {
+    func cancelsOnStreamCancellation() async throws {
         let wasCancelled = Signal()
         let started = Signal()
         // Observe cancellation by exiting the spin, not via
@@ -49,14 +49,14 @@ struct AsyncStreamBridgeTests {
         }
 
         // Wait until the flow is actually collecting before cancelling.
-        await started.wait()
+        try #require(await started.fires(safetyNet: .seconds(5)), "bridged flow never started collecting")
         task.cancel()
         await task.value
 
         // The outer iteration task can finish before the flow's collection
         // task observes its cancellation; give it a bounded convergence
         // window so a genuine regression fails instead of hanging the suite.
-        await wasCancelled.wait()
+        try #require(await wasCancelled.fires(safetyNet: .seconds(5)), "bridged flow was never cancelled after stream cancellation")
         #expect(wasCancelled.hasFired)
     }
 
@@ -94,7 +94,7 @@ struct AsyncStreamBridgeTests {
     }
 
     @Test("asAsyncThrowingStream cancels collection on stream cancellation")
-    func throwingCancelsCollection() async {
+    func throwingCancelsCollection() async throws {
         let wasCancelled = Signal()
         let started = Signal()
         // Observe cancellation by exiting the spin, not via
@@ -115,14 +115,14 @@ struct AsyncStreamBridgeTests {
         }
 
         // Wait until the flow is actually collecting before cancelling.
-        await started.wait()
+        try #require(await started.fires(safetyNet: .seconds(5)), "bridged throwing flow never started collecting")
         task.cancel()
         await task.value
 
         // The outer iteration task can finish before the flow's collection
         // task observes its cancellation; give it a bounded convergence
         // window so a genuine regression fails instead of hanging the suite.
-        await wasCancelled.wait()
+        try #require(await wasCancelled.fires(safetyNet: .seconds(5)), "bridged throwing flow was never cancelled after stream cancellation")
         #expect(wasCancelled.hasFired)
     }
 }

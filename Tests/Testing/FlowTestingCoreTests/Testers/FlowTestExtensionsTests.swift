@@ -73,8 +73,10 @@ struct FlowTestExtensionsTests {
             await parkUntilCancelled()
             cancelled.fire()
         }
-        try await flow.test(clock: TestClock()) { _ in await collecting.wait() }
-        await cancelled.wait()
+        try await flow.test(clock: TestClock()) { _ in
+            try #require(await collecting.fires(safetyNet: .seconds(5)), "the flow never started collecting")
+        }
+        try #require(await cancelled.fires(safetyNet: .seconds(5)), "collection was never cancelled when the block exited")
         #expect(cancelled.hasFired)
     }
 

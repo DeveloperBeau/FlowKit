@@ -34,13 +34,13 @@ struct WaitUntilTests {
     }
 
     @Test("A condition that never holds returns once the clock reaches the timeout")
-    func neverHoldingConditionReturnsAtTheDeadline() async {
+    func neverHoldingConditionReturnsAtTheDeadline() async throws {
         let clock = TestClock()
         let started = Signal()
         let finished = Signal()
         let wait = startNeverHoldingWait(timeout: .seconds(5), clock: clock, started: started, finished: finished)
 
-        await started.wait()
+        try #require(await started.fires(safetyNet: .seconds(5)), "the wait never started polling")
         await clock.advance(by: .seconds(5) - .milliseconds(1))
         #expect(!finished.hasFired, "the wait gave up before the clock reached its timeout")
 
@@ -50,13 +50,13 @@ struct WaitUntilTests {
     }
 
     @Test("A clock jump past the timeout is not treated as a stall")
-    func clockJumpExpiresTheTimeout() async {
+    func clockJumpExpiresTheTimeout() async throws {
         let clock = TestClock()
         let started = Signal()
         let finished = Signal()
         let wait = startNeverHoldingWait(timeout: .seconds(5), clock: clock, started: started, finished: finished)
 
-        await started.wait()
+        try #require(await started.fires(safetyNet: .seconds(5)), "the wait never started polling")
         await clock.advance(by: .seconds(60))
         await wait.value
         #expect(finished.hasFired, "a jump of more than a second extended the deadline like a stall")

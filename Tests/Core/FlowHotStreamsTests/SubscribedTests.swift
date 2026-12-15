@@ -379,7 +379,10 @@ struct SharedFlowSubscribedTests {
             for registrant in 0..<registrants {
                 group.addTask {
                     // Spread the registrations over the run of the emitter.
-                    await announced.wait(atLeast: registrant * 100 + 1)
+                    #expect(
+                        await announced.records(atLeast: registrant * 100 + 1, safetyNet: .seconds(5)),
+                        "emitter never reached announcement \(registrant * 100 + 1)"
+                    )
                     let incoming = shared.subscribed()
                     let announcedBefore = announced.count
                     return (announcedBefore, await values(from: incoming) { $0.last == -1 })

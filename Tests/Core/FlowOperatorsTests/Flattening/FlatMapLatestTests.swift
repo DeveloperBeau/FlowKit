@@ -19,7 +19,7 @@ struct FlatMapLatestTests {
         let upstream = Flow<Int> { collector in
             for value in 1...3 {
                 await collector.emit(value)
-                await delivered.wait(atLeast: value)
+                #expect(await delivered.records(atLeast: value, safetyNet: .seconds(5)), "downstream never received value \(value)")
             }
         }
 
