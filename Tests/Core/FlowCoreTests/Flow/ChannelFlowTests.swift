@@ -330,4 +330,148 @@ struct ChannelFlowTests {
 
         #expect(missingCount.withLock { $0 } == 0)
     }
+
+    // MARK: - ChannelCapacity presets
+
+    @Test("rendezvous suspends every send until the collector takes the previous value")
+    func rendezvousHandoff() async throws {
+        let log = Recorder<String>()
+        let releaseFirst = Signal()
+        let firstReceived = Signal()
+
+        let flow = Flow<Int>.channelFlow(capacity: .rendezvous) { scope in
+            let r1 = await scope.send(1)
+            log.record("sent-1:\(r1)")
+            let r2 = await scope.send(2)
+            log.record("sent-2:\(r2)")
+            let r3 = await scope.send(3)
+            log.record("sent-3:\(r3)")
+        }
+
+        let received = Recorder<Int>()
+        let task = Task {
+            await flow.collect { value in
+                received.record(value)
+                if value == 1 {
+                    firstReceived.fire()
+                    await releaseFirst.wait()
+                }
+                log.record("done-\(value)")
+            }
+        }
+        defer {
+            releaseFirst.fire()
+            task.cancel()
+        }
+
+        try #require(await firstReceived.fires(safetyNet: .seconds(5)), "first value never arrived")
+        try #require(await log.records(atLeast: 1, safetyNet: .seconds(5)), "first send never returned")
+        // With zero buffer, send(2) must stay suspended while collector holds value 1.
+        for _ in 0..<50 { await Task.yield() }
+        #expect(!log.elements.contains { $0.hasPrefix("sent-2") }, "rendezvous must not let send(2) return while value 1 is still being processed")
+
+        releaseFirst.fire()
+        try #require(await task.returns(safetyNet: .seconds(5)), "rendezvous flow never completed")
+        #expect(received.elements == [1, 2, 3])
+        let entries = log.elements
+        let doneFirst = try #require(entries.firstIndex(of: "done-1"))
+        let sentSecond = try #require(entries.firstIndex(of: "sent-2:enqueued"))
+        #expect(doneFirst < sentSecond)
+    }
+
+    @Test("rendezvous trySend returns dropped when collector is busy")
+    func rendezvousTrySendDropsWhenBusy() async throws {
+        let firstReceived = Signal()
+        let releaseFirst = Signal()
+        let droppedResult = Mutex<ChannelSendResult?>(nil)
+
+        let flow = Flow<Int>.channelFlow(capacity: .rendezvous) { scope in
+            _ = await scope.send(1)
+            #expect(await firstReceived.fires(safetyNet: .seconds(5)), "first value never reached collector")
+            droppedResult.withLock { $0 = scope.trySend(2) }
+            releaseFirst.fire()
+            scope.close()
+        }
+
+        let received = Recorder<Int>()
+        let task = Task {
+            await flow.collect { value in
+                received.record(value)
+                if value == 1 {
+                    firstReceived.fire()
+                    await releaseFirst.wait()
+                }
+            }
+        }
+        defer {
+            releaseFirst.fire()
+            task.cancel()
+        }
+
+        try #require(await task.returns(safetyNet: .seconds(5)), "rendezvous flow never ended")
+        #expect(droppedResult.withLock { $0 } == .dropped)
+        #expect(received.elements == [1])
+    }
+
+    @Test("conflated and unlimited presets match expected buffering behavior")
+    func conflatedAndUnlimitedPresets() async throws {
+        let firstReceived = Signal()
+        let releaseConsumer = Signal()
+        let producerDone = Signal()
+
+        let conflated = Flow<Int>.channelFlow(capacity: .conflated) { scope in
+            scope.trySend(1)
+            #expect(await firstReceived.fires(safetyNet: .seconds(5)), "first value never arrived")
+            for v in 2...20 { scope.trySend(v) }
+            producerDone.fire()
+            scope.close()
+        }
+        let gotConflated = Recorder<Int>()
+        let conflatedTask = Task {
+            await conflated.collect { value in
+                gotConflated.record(value)
+                if value == 1 {
+                    firstReceived.fire()
+                    await releaseConsumer.wait()
+                }
+            }
+        }
+        defer {
+            releaseConsumer.fire()
+            conflatedTask.cancel()
+        }
+        try #require(await producerDone.fires(safetyNet: .seconds(5)), "conflated producer stalled")
+        releaseConsumer.fire()
+        try #require(await conflatedTask.returns(safetyNet: .seconds(5)), "conflated flow never ended")
+        #expect(gotConflated.elements == [1, 20])
+
+        let unlimited = Flow<Int>.channelFlow(capacity: .unlimited) { scope in
+            for v in 0..<200 { scope.trySend(v) }
+            scope.close()
+        }
+        let gotUnlimited = Recorder<Int>()
+        await unlimited.collect { gotUnlimited.record($0) }
+        #expect(gotUnlimited.elements == Array(0..<200))
+    }
+
+    @Test("buffered(0) behaves as rendezvous and buffered(n) bounds sends")
+    func bufferedPresets() async throws {
+        let zero = Flow<Int>.channelFlow(capacity: .buffered(0)) { scope in
+            _ = await scope.send(10)
+            _ = await scope.send(20)
+        }
+        let gotZero = Recorder<Int>()
+        await zero.collect { gotZero.record($0) }
+        #expect(gotZero.elements == [10, 20])
+
+        let buffered = Flow<Int>.callbackFlow(capacity: .buffered(2), onBufferOverflow: .suspend) { scope in
+            _ = await scope.send(1)
+            _ = await scope.send(2)
+            scope.close()
+            await scope.awaitClose()
+        }
+        let gotBuffered = Recorder<Int>()
+        await buffered.collect { gotBuffered.record($0) }
+        #expect(gotBuffered.elements == [1, 2])
+    }
 }

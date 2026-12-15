@@ -75,6 +75,86 @@ extension ThrowingFlow {
         }
     }
 
+    /// Builds a cold throwing flow from a producer block using a named ``ChannelCapacity`` preset.
+    public static func channelFlow(
+        capacity: ChannelCapacity,
+        onBufferOverflow: BufferOverflow = .suspend,
+        _ block: @escaping @Sendable (ThrowingProducerScope<Element>) async throws -> Void
+    ) -> ThrowingFlow<Element> {
+        switch capacity {
+        case .rendezvous:
+            return rendezvousChannelFlow(block)
+        case .buffered(let count):
+            if count <= 0 {
+                return rendezvousChannelFlow(block)
+            }
+            return channelFlow(bufferCapacity: count, onBufferOverflow: onBufferOverflow, block)
+        case .conflated:
+            return channelFlow(bufferCapacity: 1, onBufferOverflow: .dropOldest, block)
+        case .unlimited:
+            return channelFlow(bufferCapacity: 0, onBufferOverflow: .dropOldest, block)
+        }
+    }
+
+    private static func rendezvousChannelFlow(
+        _ block: @escaping @Sendable (ThrowingProducerScope<Element>) async throws -> Void
+    ) -> ThrowingFlow<Element> {
+        ThrowingFlow { downstream in
+            let rendezvous = RendezvousChannel<Element>()
+            let base = ProducerScope<Element>(
+                continuation: nil,
+                closeState: Mutex(.init()),
+                gate: nil,
+                rendezvous: rendezvous
+            )
+            let failure = Mutex<(any Error)?>(nil)
+            let scope = ThrowingProducerScope<Element>(base: base, failure: failure)
+
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    do {
+                        try await block(scope)
+                        scope.close()
+                    } catch {
+                        if Task.isCancelled {
+                            scope.close()
+                        } else {
+                            scope.close(throwing: error)
+                        }
+                    }
+                }
+                group.addTask {
+                    defer {
+                        rendezvous.close()
+                        base.markClosed()
+                    }
+                    while let value = await rendezvous.receive() {
+                        try await downstream.emit(value)
+                        if Task.isCancelled { break }
+                    }
+                }
+                for try await _ in group {}
+            }
+            if let error = failure.withLock({ $0 }) { throw error }
+        }
+    }
+
+    /// A ``channelFlow(capacity:onBufferOverflow:_:)`` for bridging a callback or delegate API that can fail using a named ``ChannelCapacity`` preset.
+    public static func callbackFlow(
+        capacity: ChannelCapacity,
+        onBufferOverflow: BufferOverflow = .suspend,
+        onMissingAwaitClose: (@Sendable () -> Void)? = nil,
+        _ block: @escaping @Sendable (ThrowingProducerScope<Element>) async throws -> Void
+    ) -> ThrowingFlow<Element> {
+        channelFlow(capacity: capacity, onBufferOverflow: onBufferOverflow) { scope in
+            try await block(scope)
+            let properlyClosed = scope.base.closeState.withLock { $0.awaitCloseInvoked || $0.isClosed }
+            if !properlyClosed {
+                handleMissingAwaitClose(hook: onMissingAwaitClose)
+            }
+        }
+    }
+
     /// A ``channelFlow(bufferCapacity:onBufferOverflow:_:)`` for bridging a
     /// callback or delegate API that can end with an error.
     ///
