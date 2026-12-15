@@ -223,7 +223,7 @@ struct ChannelFlowTests {
             scope.trySend(1)
             started.fire()
             // Also close from inside, racing the collector cancellation and the
-            // stream termination — all three call markClosed.
+            // stream termination. All three call markClosed.
             scope.close()
             await scope.awaitClose { teardowns.withLock { $0 += 1 } }
         }
@@ -294,5 +294,40 @@ struct ChannelFlowTests {
         let (first, second) = await (a, b)
         #expect(first == [1, 2, 3])
         #expect(second == [1, 2, 3], "a second collector gets its own full copy, not the leftovers of the first")
+    }
+
+    @Test("callbackFlow invokes onMissingAwaitClose in both debug and release when block returns without awaitClose or close")
+    func callbackFlowMissingAwaitCloseHookFires() async {
+        let missingCount = Mutex(0)
+        let flow = Flow<Int>.callbackFlow(onMissingAwaitClose: {
+            missingCount.withLock { $0 += 1 }
+        }) { scope in
+            scope.trySend(1)
+        }
+        await flow.collect { _ in }
+        #expect(missingCount.withLock { $0 } == 1)
+    }
+
+    @Test("callbackFlow does not invoke onMissingAwaitClose when awaitClose or close is called")
+    func callbackFlowMissingAwaitCloseHookSilentWhenClosed() async {
+        let missingCount = Mutex(0)
+        let withClose = Flow<Int>.callbackFlow(onMissingAwaitClose: {
+            missingCount.withLock { $0 += 1 }
+        }) { scope in
+            scope.trySend(1)
+            scope.close()
+        }
+        await withClose.collect { _ in }
+
+        let withAwaitClose = Flow<Int>.callbackFlow(onMissingAwaitClose: {
+            missingCount.withLock { $0 += 1 }
+        }) { scope in
+            scope.trySend(1)
+            scope.close()
+            await scope.awaitClose()
+        }
+        await withAwaitClose.collect { _ in }
+
+        #expect(missingCount.withLock { $0 } == 0)
     }
 }
