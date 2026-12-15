@@ -156,7 +156,7 @@ private final class CoordinatedStateFlow<Element: Sendable & Equatable>: StateFl
     }
 }
 
-private actor CoordinatedSharedFlow<Element: Sendable>: SharedFlow, SubscriberCountWaiting {
+private actor CoordinatedSharedFlow<Element: Sendable>: SharedFlow, SubscribingSharedFlow, SubscriberCountWaiting {
     private let inner: MutableSharedFlow<Element>
     private let coordinator: SharingCoordinator
     private var activated: Bool = false
@@ -181,6 +181,12 @@ private actor CoordinatedSharedFlow<Element: Sendable>: SharedFlow, SubscriberCo
     }
 
     nonisolated func asFlow() -> Flow<Element> {
+        asFlow(onSubscription: { _ in })
+    }
+
+    nonisolated func asFlow(
+        onSubscription action: @escaping @Sendable (Collector<Element>) async -> Void
+    ) -> Flow<Element> {
         Flow<Element> { [weak self] collector in
             guard let self else { return }
             await self.ensureActivated()
@@ -192,6 +198,7 @@ private actor CoordinatedSharedFlow<Element: Sendable>: SharedFlow, SubscriberCo
             await self.coordinator.subscriberWillAttach()
             let values = self.inner.subscribed()
             await self.coordinator.subscriberDidAttach()
+            await action(collector)
             await values.collect { value in
                 await collector.emit(value)
             }
