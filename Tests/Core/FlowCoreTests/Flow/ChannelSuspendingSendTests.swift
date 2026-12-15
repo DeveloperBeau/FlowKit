@@ -3,6 +3,7 @@ import FlowSharedModels
 import FlowTesting
 import FlowTestSupport
 @testable import FlowCore
+import Dispatch
 
 /// Yields a bounded number of times so a "did not happen" assertion gives the
 /// wrong behaviour every scheduling chance to occur before it is checked.
@@ -184,5 +185,158 @@ struct ChannelSuspendingSendTests {
             await settle()
             #expect(received.count == countAtTermination, "no delivery after termination")
         }
+    }
+
+    // MARK: - Synchronous backpressure (trySend under .suspend and trySendBlocking)
+
+    @Test("trySend returns .dropped when buffer is full under .suspend")
+    func trySendDropsWhenFullUnderSuspend() async throws {
+        let firstReceived = Signal()
+        let releaseConsumer = Signal()
+        let producerDone = Signal()
+        let droppedCount = Mutex(0)
+        let enqueuedCount = Mutex(0)
+
+        let flow = Flow<Int>.callbackFlow(bufferCapacity: 2, onBufferOverflow: .suspend) { scope in
+            #expect(scope.trySend(0) == .enqueued)
+            #expect(await firstReceived.fires(safetyNet: .seconds(5)), "first value never arrived")
+            for value in 1...100 {
+                switch scope.trySend(value) {
+                case .enqueued:
+                    enqueuedCount.withLock { $0 += 1 }
+                case .dropped:
+                    droppedCount.withLock { $0 += 1 }
+                case .closed:
+                    break
+                }
+            }
+            producerDone.fire()
+            scope.close()
+            await scope.awaitClose()
+        }
+
+        let received = Recorder<Int>()
+        let task = Task {
+            await flow.collect { value in
+                received.record(value)
+                if value == 0 {
+                    firstReceived.fire()
+                    await releaseConsumer.wait()
+                }
+            }
+        }
+        defer {
+            releaseConsumer.fire()
+            task.cancel()
+        }
+
+        try #require(await producerDone.fires(safetyNet: .seconds(5)), "producer stalled on trySend")
+        releaseConsumer.fire()
+        try #require(await task.returns(safetyNet: .seconds(5)), "collection never completed")
+        // Value 0 is held by consumer (occupying 1 slot), so at most 1 more fits before drops.
+        #expect(enqueuedCount.withLock { $0 } <= 2)
+        #expect(droppedCount.withLock { $0 } >= 98)
+        #expect(received.elements.count == 1 + enqueuedCount.withLock { $0 })
+    }
+
+    @Test("trySendBlocking backpressures an off-pool thread under .suspend without losing values")
+    func trySendBlockingBackpressuresOffPoolThread() async throws {
+        let queue = DispatchQueue(label: "ChannelSuspendingSendTests.blocking")
+        let firstReceived = Signal()
+        let releaseFirst = Signal()
+        let log = Recorder<String>()
+
+        let flow = Flow<Int>.callbackFlow(bufferCapacity: 1, onBufferOverflow: .suspend) { scope in
+            queue.async {
+                let r1 = scope.trySendBlocking(1)
+                log.record("sent-1:\(r1)")
+                let r2 = scope.trySendBlocking(2)
+                log.record("sent-2:\(r2)")
+                let r3 = scope.trySendBlocking(3)
+                log.record("sent-3:\(r3)")
+                scope.close()
+            }
+            await scope.awaitClose()
+        }
+
+        let received = Recorder<Int>()
+        let task = Task {
+            await flow.collect { value in
+                received.record(value)
+                if value == 1 {
+                    firstReceived.fire()
+                    await releaseFirst.wait()
+                }
+                log.record("done-\(value)")
+            }
+        }
+        defer {
+            releaseFirst.fire()
+            task.cancel()
+        }
+
+        try #require(await firstReceived.fires(safetyNet: .seconds(5)), "first value never arrived")
+        try #require(await log.records(atLeast: 1, safetyNet: .seconds(5)), "first blocking send never returned")
+        await settle()
+        #expect(!log.elements.contains { $0.hasPrefix("sent-2") }, "capacity 1 must block the second trySendBlocking until value 1 is done")
+
+        releaseFirst.fire()
+        try #require(await task.returns(safetyNet: .seconds(5)), "blocking callbackFlow never completed")
+        #expect(received.elements == [1, 2, 3])
+    }
+
+    @Test("trySendBlocking on a rendezvous channel unblocks with .closed when collector cancels")
+    func trySendBlockingRendezvousUnblocksOnCancel() async throws {
+        let queue = DispatchQueue(label: "ChannelSuspendingSendTests.rendezvousBlocking")
+        let firstReceived = Signal()
+        let blockedFinished = Signal()
+        let blockedResult = Mutex<ChannelSendResult?>(nil)
+
+        let flow = Flow<Int>.callbackFlow(capacity: .rendezvous) { scope in
+            queue.async {
+                _ = scope.trySendBlocking(1)
+                let second = scope.trySendBlocking(2)
+                blockedResult.withLock { $0 = second }
+                blockedFinished.fire()
+            }
+            await scope.awaitClose()
+        }
+
+        let task = Task {
+            await flow.collect { value in
+                if value == 1 {
+                    firstReceived.fire()
+                    await parkUntilCancelled()
+                }
+            }
+        }
+        defer { task.cancel() }
+
+        try #require(await firstReceived.fires(safetyNet: .seconds(5)), "first value never reached collector")
+        task.cancel()
+        try #require(await blockedFinished.fires(safetyNet: .seconds(5)), "blocked trySendBlocking never woke on cancel")
+        #expect(blockedResult.withLock { $0 } == .closed)
+    }
+
+    @Test("ThrowingProducerScope.trySendBlocking delivers all values and reports error")
+    func throwingTrySendBlockingDeliversAndFails() async throws {
+        struct SyncBoom: Error, Equatable {}
+        let queue = DispatchQueue(label: "ChannelSuspendingSendTests.throwingBlocking")
+
+        let flow = ThrowingFlow<Int>.callbackFlow(bufferCapacity: 2, onBufferOverflow: .suspend) { scope in
+            queue.async {
+                for value in 1...10 {
+                    _ = scope.trySendBlocking(value)
+                }
+                scope.close(throwing: SyncBoom())
+            }
+            await scope.awaitClose()
+        }
+
+        let received = Recorder<Int>()
+        await #expect(throws: SyncBoom()) {
+            try await flow.collect { received.record($0) }
+        }
+        #expect(received.elements == Array(1...10))
     }
 }

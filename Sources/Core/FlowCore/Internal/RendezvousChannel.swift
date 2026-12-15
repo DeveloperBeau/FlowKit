@@ -6,10 +6,48 @@ import FlowSharedModels
 /// Every `send` suspends until a collector calls `receive`, and `trySend`
 /// succeeds only when a collector is already parked waiting for a value.
 internal final class RendezvousChannel<Element: Sendable>: Sendable {
+    private final class BlockingSenderWaiter: @unchecked Sendable {
+        private let condition = NSCondition()
+        private var resolved = false
+        private var result: ChannelSendResult = .closed
+
+        func wait() -> ChannelSendResult {
+            condition.lock()
+            while !resolved {
+                condition.wait()
+            }
+            let r = result
+            condition.unlock()
+            return r
+        }
+
+        func resume(returning value: ChannelSendResult) {
+            condition.lock()
+            result = value
+            resolved = true
+            condition.signal()
+            condition.unlock()
+        }
+    }
+
+    private enum SenderResolution {
+        case async(CheckedContinuation<ChannelSendResult, Never>)
+        case blocking(BlockingSenderWaiter)
+
+        func resume(returning result: ChannelSendResult) {
+            switch self {
+            case .async(let continuation):
+                continuation.resume(returning: result)
+            case .blocking(let waiter):
+                waiter.resume(returning: result)
+            }
+        }
+    }
+
     private struct PendingSender {
         let id: UUID
         let value: Element
-        let continuation: CheckedContinuation<ChannelSendResult, Never>
+        let resolution: SenderResolution
     }
 
     private struct State {
@@ -27,7 +65,7 @@ internal final class RendezvousChannel<Element: Sendable>: Sendable {
     }
 
     private enum ReceiveAction {
-        case value(Element, CheckedContinuation<ChannelSendResult, Never>)
+        case value(Element, SenderResolution)
         case finish
         case parked
     }
@@ -62,7 +100,7 @@ internal final class RendezvousChannel<Element: Sendable>: Sendable {
                         s.receiver = nil
                         return .handoff(receiver)
                     }
-                    s.senders.append(PendingSender(id: id, value: value, continuation: continuation))
+                    s.senders.append(PendingSender(id: id, value: value, resolution: .async(continuation)))
                     return .parked
                 }
                 switch action {
@@ -80,6 +118,30 @@ internal final class RendezvousChannel<Element: Sendable>: Sendable {
         }
     }
 
+    /// Blocks the calling thread until a collector takes `value` or the channel closes.
+    /// Call only from threads outside the Swift cooperative pool.
+    internal func sendBlocking(_ value: Element) -> ChannelSendResult {
+        let waiter = BlockingSenderWaiter()
+        let action: SendAction = state.withLock { s in
+            guard !s.closed else { return .immediate(.closed) }
+            if let receiver = s.receiver {
+                s.receiver = nil
+                return .handoff(receiver)
+            }
+            s.senders.append(PendingSender(id: UUID(), value: value, resolution: .blocking(waiter)))
+            return .parked
+        }
+        switch action {
+        case .immediate(let result):
+            return result
+        case .handoff(let receiver):
+            receiver.resume(returning: value)
+            return .enqueued
+        case .parked:
+            return waiter.wait()
+        }
+    }
+
     /// Takes the next value from a parked sender, or suspends until a sender
     /// arrives or the channel closes.
     internal func receive() async -> Element? {
@@ -88,7 +150,7 @@ internal final class RendezvousChannel<Element: Sendable>: Sendable {
                 let action: ReceiveAction = state.withLock { s in
                     if !s.senders.isEmpty {
                         let sender = s.senders.removeFirst()
-                        return .value(sender.value, sender.continuation)
+                        return .value(sender.value, sender.resolution)
                     }
                     if s.closed {
                         return .finish
@@ -128,15 +190,15 @@ internal final class RendezvousChannel<Element: Sendable>: Sendable {
             return (pending, r)
         }
         for sender in senders {
-            sender.continuation.resume(returning: .closed)
+            sender.resolution.resume(returning: .closed)
         }
         receiver?.resume(returning: nil)
     }
 
     private func cancelSend(id: UUID) {
-        let waiter: CheckedContinuation<ChannelSendResult, Never>? = state.withLock { s in
+        let waiter: SenderResolution? = state.withLock { s in
             if let index = s.senders.firstIndex(where: { $0.id == id }) {
-                return s.senders.remove(at: index).continuation
+                return s.senders.remove(at: index).resolution
             }
             s.cancelledSenderIDs.insert(id)
             return nil

@@ -63,7 +63,7 @@ extension ThrowingFlow {
                     }
                     for await value in stream {
                         try await downstream.emit(value)
-                        await gate?.release()
+                        gate?.release()
                         if Task.isCancelled { break }
                     }
                 }
