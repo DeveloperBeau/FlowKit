@@ -2,6 +2,65 @@
 
 All notable changes to FlowKit are documented here.
 
+## 2.6.0 - 2026-12-15
+
+### Added
+
+- `ThrowingFlow` terminal operators: `toArray()`, `last()`, `count()`, `reduce`, `exactlyOne()`,
+  `collectLatest`, `contains(where:)`, and `allSatisfy(_:)`. Predicates and accumulators can be
+  `async` and can throw. (#100)
+- `ThrowingFlow` buffering operators: `buffer(size:policy:)`, `bufferUnbounded()`, and
+  `keepingLatest()`. (#101)
+- Array overloads `Flow.combineLatest(_:)` and `ThrowingFlow.combineLatest(_:)`, with optional
+  transform closures, to combine any number of homogeneous flows. (#102)
+- `SharedFlow.onSubscription` overloads taking `() async -> Void` or
+  `(Collector<Element>) async -> Void`. Each collector is registered synchronously before the hook
+  runs, so early emissions on `replay: 0` are not lost. (#103)
+- `flowOn(_ executor: some TaskExecutor)` (on iOS 18+, macOS 15+, tvOS 18+, watchOS 11+,
+  visionOS 2+, Linux and Android) and `flowOn(priority: TaskPriority)` on `Flow` and
+  `ThrowingFlow`. Upstream work runs on the chosen executor or priority while downstream stays on
+  the collector's context. (#104)
+- `ChannelCapacity` presets (`.rendezvous`, `.buffered(Int)`, `.conflated`, `.unlimited`) and
+  `capacity:` overloads on `Flow.channelFlow`, `Flow.callbackFlow`, `ThrowingFlow.channelFlow`,
+  and `ThrowingFlow.callbackFlow`. `.rendezvous` hands each value from `send` directly to a
+  waiting collector with no buffer. (#107)
+- `ThrowingSharedFlow`, `ThrowingStateFlow`, and `ThrowingFlow.asSharedFlow` / `asStateFlow` so a
+  throwing cold flow can be multicast directly while caching and rethrowing any upstream failure
+  to current and future collectors. (#108)
+- `ProducerScope.trySendBlocking(_:)` and `ThrowingProducerScope.trySendBlocking(_:)` to block a
+  non-cooperative worker thread until buffer space is free or the channel closes. (#109)
+- Release fault diagnostics (`os.Logger.fault` on Apple platforms, `stderr` on Linux and Android)
+  and an optional `onMissingAwaitClose` hook on `Flow.callbackFlow` and
+  `ThrowingFlow.callbackFlow` when a producer block returns without calling `awaitClose` or
+  `close()`. (#105)
+
+### Changed
+
+- `StateFlow`, `MutableStateFlow`, `asStateFlow`, `ObservedStateFlow`, `@CollectedState`, and
+  UIKit/AppKit `collect(_:)` no longer require `Element: Equatable`. Any `Element: Sendable` is
+  accepted. `Equatable` elements keep automatic `==` deduplication, and non-`Equatable` elements
+  accept an optional `isEquivalent` predicate. (#106)
+- `ProducerScope.trySend(_:)` and `ThrowingProducerScope.trySend(_:)` now enforce the buffer bound
+  under `onBufferOverflow: .suspend` and return `.dropped` when full instead of buffering without
+  limit. (#109)
+- `Flow.init(observing:_:isolation:)` now accepts `KeyPath<Root, Element> & Sendable` directly so
+  plain key path literals like `\.count` compile without a retroactive `KeyPath: Sendable`
+  conformance. (#98)
+
+### Fixed
+
+- `debounce` now flushes its held value immediately when the upstream completes normally (and
+  drops it on error or cancellation), keeps a fired value until downstream is ready, and preserves
+  deadlines that arrive while the timer is not waiting. (#92, #96, #99)
+- `ThrowingFlow.merge`, `ThrowingFlow.debounce`, `ThrowingFlow.throttle`, `ThrowingFlow.sample`,
+  and `ThrowingFlow.channelFlow` now rethrow the first upstream or inner failure immediately even
+  while sibling tasks or timers remain open. (#91, #92, #97)
+- `ThrowingFlow.flatMapLatest` now ends promptly when an inner flow fails. (#83)
+- Shared flows with `.whileSubscribed` now start their upstream only after a returning subscriber
+  reads its replay. (#71)
+- Documentation, DocC tutorials, and `skills/flowkit/` guides match the 2.6.0 API, and test suites
+  use bounded waits. (#72, #82, #87, #88, #110)
+
 ## 2.5.0 - 2026-11-25
 
 ### Added
@@ -94,7 +153,7 @@ The public API is unchanged.
   corrects the testing and bridge notes. The silent-source example uses a `TestClock` instead
   of a real-clock timeout.
 
-## 2.4.2 — 2026-11-04
+## 2.4.2 - 2026-11-04
 
 ### Fixed
 
@@ -107,7 +166,7 @@ The public API is unchanged.
 - `prefix(_:)` and `prefix(while:)` on `Flow` and `ThrowingFlow` now cancel the upstream once
   they stop taking values, so the prefixed flow completes even when the upstream stays open.
 
-## 2.4.1 — 2026-10-26
+## 2.4.1 - 2026-10-26
 
 ### Fixed
 
@@ -117,7 +176,7 @@ The public API is unchanged.
   first. An upstream that ignores cancellation delays the reset, and the next subscriber, until
   it returns.
 
-## 2.4.0 — 2026-10-26
+## 2.4.0 - 2026-10-26
 
 ### Changed
 
@@ -141,7 +200,7 @@ The public API is unchanged.
   receives stale values. Pass a long `replayExpiration` to keep the replay across gaps.
   `asStateFlow` keeps its value, as before.
 
-## 2.3.0 — 2026-10-05
+## 2.3.0 - 2026-10-05
 
 ### Added
 
@@ -174,7 +233,7 @@ The public API is unchanged.
   no clock-free quiet-flow check, and `tap(after:)` is still the only way to know an operator
   has processed a value.
 
-## 2.2.0 — 2026-10-05
+## 2.2.0 - 2026-10-05
 
 ### Added
 
@@ -208,12 +267,12 @@ The public API is unchanged.
   correct test.
 - CI tests every target in the release configuration on macOS, including the UI targets.
 
-## 2.1.0 — 2026-09-22
+## 2.1.0 - 2026-09-22
 
 ### Changed
 
 - Reorganized `Sources/` and `Tests/` from a flat list of target directories into
-  layer-based groups — `Shared/`, `Core/`, `UI/`, `Testing/` — mirroring the `Flow`,
+  layer-based groups (`Shared/`, `Core/`, `UI/`, `Testing/`) mirroring the `Flow`,
   `FlowTesting`, and `FlowUI` products, and split the largest targets' flat file lists
   into subfolders by responsibility (e.g. `FlowCore` into `Flow`/`ThrowingFlow`,
   `FlowOperatorsTests` into per-operator-category folders). This is a pure internal
@@ -224,7 +283,7 @@ The public API is unchanged.
   `swift-crypto` is scoped to a test target, so it never reaches consumers of `Flow`,
   `FlowTesting`, or `FlowUI`.
 
-## 2.0.0 — 2026-08-25
+## 2.0.0 - 2026-08-25
 
 ### Breaking
 
@@ -246,7 +305,7 @@ closure.
 
 Most consumers need no changes: if your code compiles against 1.2.2 without storing a
 non-`Sendable` value in a `Mutex`, it compiles here unchanged. If it doesn't, the compiler
-points at the exact declaration — make the stored type `Sendable`, or move it out of the
+points at the exact declaration. Make the stored type `Sendable`, or move it out of the
 `Mutex`. There is no runtime behaviour change to account for either way.
 
 ### Added
@@ -255,7 +314,7 @@ points at the exact declaration — make the stored type `Sendable`, or move it 
   API 28) with the Swift SDK for Android. Every pull request is gated on that build.
 - A nightly, non-blocking job runs the eight non-UI test suites on an x86_64 Android
   emulator. It is the only place FlowKit is executed on Android, and it is not a required
-  check — the Android build is guaranteed, Android runtime behaviour is monitored.
+  check. The Android build is guaranteed, and Android runtime behaviour is monitored.
   `FlowUI` remains Apple-only.
 
 ### Changed
