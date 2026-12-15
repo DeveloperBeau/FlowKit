@@ -32,7 +32,7 @@ extension MutableSharedFlow {
 
 /// A `StateFlow` wrapper that forwards reads and subscriptions to a
 /// `MutableStateFlow` without exposing its mutation members.
-private struct ReadOnlyStateFlow<Element: Sendable & Equatable>: StateFlow {
+private struct ReadOnlyStateFlow<Element: Sendable>: StateFlow {
     let base: MutableStateFlow<Element>
 
     var value: Element { base.value }

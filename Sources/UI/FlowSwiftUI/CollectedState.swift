@@ -26,7 +26,7 @@ public import FlowHotStreams
 @available(iOS 17, macOS 14, tvOS 17, watchOS 10, visionOS 1, *)
 @propertyWrapper
 @MainActor
-public struct CollectedState<Element: Sendable & Equatable>: DynamicProperty {
+public struct CollectedState<Element: Sendable>: DynamicProperty {
     @State private var observed: ObservedStateFlow<Element>
 
     public init(
@@ -34,6 +34,21 @@ public struct CollectedState<Element: Sendable & Equatable>: DynamicProperty {
         _ source: @autoclosure () -> any StateFlow<Element>,
         animation: Animation? = nil
     ) {
+        let policy: ObservedStateFlow<Element>.UpdatePolicy = if let animation {
+            .animated(animation)
+        } else {
+            .immediate
+        }
+        _observed = State(initialValue: ObservedStateFlow(
+            source(), initialValue: initialValue, updatePolicy: policy
+        ))
+    }
+
+    public init(
+        wrappedValue initialValue: Element,
+        _ source: @autoclosure () -> any StateFlow<Element>,
+        animation: Animation? = nil
+    ) where Element: Equatable {
         let policy: ObservedStateFlow<Element>.UpdatePolicy = if let animation {
             .animated(animation)
         } else {

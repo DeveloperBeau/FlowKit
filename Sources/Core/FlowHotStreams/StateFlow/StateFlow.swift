@@ -4,7 +4,7 @@ public import FlowCore
 /// mirroring Kotlin's `StateFlow`. Collectors receive the current value on
 /// subscription and every distinct update after it.
 public protocol StateFlow<Element>: Sendable {
-    associatedtype Element: Sendable & Equatable
+    associatedtype Element: Sendable
 
     /// The current value. Synchronous, like Kotlin's `StateFlow.value`.
     var value: Element { get }
