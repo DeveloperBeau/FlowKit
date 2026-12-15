@@ -60,13 +60,54 @@ public struct ProducerScope<Element: Sendable>: Sendable {
     ///
     /// - Returns: ``ChannelSendResult/enqueued`` when buffered (or handed to a
     ///   parked rendezvous collector), ``ChannelSendResult/dropped`` when the
-    ///   buffer was full under a dropping policy or no rendezvous collector was
-    ///   waiting, or ``ChannelSendResult/closed`` once the flow has ended.
+    ///   buffer is full under `.dropLatest`, `.suspend`, or `.rendezvous`, or
+    ///   ``ChannelSendResult/closed`` once the flow has ended.
     @discardableResult
     public func trySend(_ value: Element) -> ChannelSendResult {
         if let rendezvous {
             return rendezvous.trySend(value)
         }
+        if let gate {
+            switch gate.tryAcquire() {
+            case .closed:
+                return .closed
+            case .full:
+                return .dropped
+            case .acquired:
+                let result = yieldToStream(value)
+                if result != .enqueued {
+                    gate.release()
+                }
+                return result
+            }
+        }
+        return yieldToStream(value)
+    }
+
+    /// Pushes `value` downstream, blocking the calling thread until buffer space
+    /// is available (under `.suspend` or `.rendezvous`) or the channel closes.
+    ///
+    /// Call this only from non-cooperative threads such as dedicated worker
+    /// threads or synchronous delegate callbacks off the Swift cooperative pool.
+    /// Calling it from the Swift concurrency cooperative pool can deadlock.
+    @discardableResult
+    public func trySendBlocking(_ value: Element) -> ChannelSendResult {
+        guard !isClosedForSend else { return .closed }
+        if let rendezvous {
+            return rendezvous.sendBlocking(value)
+        }
+        if let gate {
+            guard gate.acquireBlocking() else { return .closed }
+            let result = yieldToStream(value)
+            if result != .enqueued {
+                gate.release()
+            }
+            return result
+        }
+        return yieldToStream(value)
+    }
+
+    private func yieldToStream(_ value: Element) -> ChannelSendResult {
         guard let continuation else { return .closed }
         switch continuation.yield(value) {
         case .enqueued:
@@ -91,9 +132,6 @@ public struct ProducerScope<Element: Sendable>: Sendable {
     /// takes the value. Under the dropping policies or an unbounded channel it
     /// behaves like ``trySend(_:)`` and never suspends.
     ///
-    /// Only suspending sends participate in backpressure; a ``trySend(_:)``
-    /// on the same channel enqueues without occupying a slot.
-    ///
     /// - Parameter value: The value to deliver downstream.
     /// - Returns: ``ChannelSendResult/enqueued`` when buffered or handed off;
     ///   ``ChannelSendResult/dropped`` when a dropping policy discarded it;
@@ -112,18 +150,18 @@ public struct ProducerScope<Element: Sendable>: Sendable {
             let acquired = await withTaskCancellationHandler {
                 await gate.acquire(id: id)
             } onCancel: {
-                Task { await gate.cancel(id: id) }
+                gate.cancel(id: id)
             }
             guard acquired else { return .closed }
-            let result = trySend(value)
+            let result = yieldToStream(value)
             if result != .enqueued {
                 // The value never reached the buffer, so the consumer will
                 // never release the slot this send acquired.
-                await gate.release()
+                gate.release()
             }
             return result
         }
-        return trySend(value)
+        return yieldToStream(value)
     }
 
     /// Whether the channel has closed. Once `true`, ``trySend(_:)`` returns
@@ -184,10 +222,7 @@ public struct ProducerScope<Element: Sendable>: Sendable {
         waiter?.resume()
         if firstClose {
             rendezvous?.close()
-            if let gate {
-                // Wake any producer suspended in `send` so teardown can finish.
-                Task { await gate.close() }
-            }
+            gate?.close()
         }
     }
 }
@@ -245,7 +280,7 @@ extension Flow {
                         await downstream.emit(value)
                         // The consumer has processed the value: free its
                         // backpressure slot so a suspended send can resume.
-                        await gate?.release()
+                        gate?.release()
                         if Task.isCancelled { break }
                     }
                     // Downstream drained or cancelled: wake a parked producer

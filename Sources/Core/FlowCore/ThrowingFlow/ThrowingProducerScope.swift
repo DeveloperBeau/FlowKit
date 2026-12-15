@@ -22,6 +22,13 @@ public struct ThrowingProducerScope<Element: Sendable>: Sendable {
         base.trySend(value)
     }
 
+    /// Pushes `value` downstream, blocking the calling thread until buffer space is available or the channel closes.
+    /// Call only from threads outside the Swift cooperative pool.
+    @discardableResult
+    public func trySendBlocking(_ value: Element) -> ChannelSendResult {
+        base.trySendBlocking(value)
+    }
+
     /// Pushes `value` downstream, suspending for backpressure under the
     /// `.suspend` overflow policy, the same as ``ProducerScope/send(_:)``.
     @discardableResult
