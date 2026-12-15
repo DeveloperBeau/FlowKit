@@ -1,6 +1,6 @@
 ---
 name: flowkit
-description: How FlowKit flows behave in code that uses them. Use when you write, change, review or test Swift code that uses Flow, ThrowingFlow, callbackFlow, channelFlow, MutableStateFlow, MutableSharedFlow, asStateFlow, asSharedFlow, FlowRecorder or the FlowTesting module.
+description: How FlowKit flows behave in code that uses them. Use when you write, change, review or test Swift code that uses Flow, ThrowingFlow, callbackFlow, channelFlow, MutableStateFlow, MutableSharedFlow, ThrowingStateFlow, ThrowingSharedFlow, asStateFlow, asSharedFlow, flowOn, onSubscription, FlowRecorder or the FlowTesting module.
 ---
 
 # FlowKit
@@ -14,7 +14,7 @@ Import only the four products. The internal targets (`FlowCore`, `FlowOperators`
 
 | Product | Use it when | Read |
 |---|---|---|
-| `Flow` | You build, transform, share or collect streams. It holds `Flow`, `ThrowingFlow`, the operators, `MutableStateFlow`, `MutableSharedFlow`, `FlowScope` and `Mutex`. | [Flow.md](Flow.md) |
+| `Flow` | You build, transform, share or collect streams. It holds `Flow`, `ThrowingFlow`, the operators, `MutableStateFlow`, `MutableSharedFlow`, `ThrowingStateFlow`, `ThrowingSharedFlow`, `FlowScope` and `Mutex`. | [Flow.md](Flow.md) |
 | `FlowTesting` | You test flows in a test target. It re-exports `TestClock` and `FlowTestError`. It links the `Testing` framework. | [FlowTesting.md](FlowTesting.md) |
 | `FlowRecording` | You record a flow in code that cannot link `Testing`, for example a UI-test host app or a preview. | [FlowTesting.md](FlowTesting.md) |
 | `FlowUI` | A SwiftUI view, a UIKit controller or an AppKit controller observes a flow. It re-exports `Flow`. | [FlowUI.md](FlowUI.md) |

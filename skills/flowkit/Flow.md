@@ -9,16 +9,19 @@
 | Start | The body runs only when you call `collect`. | The producer runs when you make the stream. |
 | Collectors | Each `collect` runs the body again, independently. | One consumer. |
 | Replay | None. A new collector starts from the beginning. | None. |
-| Multicast | On `Flow` only, after `asStateFlow` or `asSharedFlow`. A `ThrowingFlow` must `catch` first. | No. |
+| Multicast | After `asStateFlow` or `asSharedFlow`. On `Flow` they return `StateFlow` or `SharedFlow`. On `ThrowingFlow` they return `ThrowingStateFlow` or `ThrowingSharedFlow`. | No. |
 | Failure | `Flow` cannot fail. `ThrowingFlow` can. | `AsyncThrowingStream` for failure. |
 
 - `collect` returns only when the body returns. A body that never returns makes `collect`
   suspend until the task is cancelled.
 - `collector.emit(value)` calls the downstream action directly and suspends until it returns.
   Thus, with no `buffer`, a slow collector slows the producer.
-- There is no scheduler hop. The body runs in the task that collects. There is no `flowOn`.
-  `observe(on:)`, `receive(on:)` and `subscribeOn` are unavailable. Isolate the collecting side
-  with an actor or `@MainActor`.
+- With no `flowOn`, there is no scheduler hop. The body runs in the task that collects. Use
+  `flowOn(_ executor:)` (iOS 18+, macOS 15+, tvOS 18+, watchOS 11+, visionOS 2+, Linux and
+  Android) to run the upstream on a `TaskExecutor`, or `flowOn(priority:)` on all platforms to
+  run the upstream at a `TaskPriority`. Downstream stays on the collector's context.
+  `observe(on:)`, `receive(on:)` and `subscribeOn` are unavailable and point to `flowOn`.
+  Isolate the collecting side with an actor or `@MainActor`.
 - The names of RxSwift and Combine are marked `unavailable` with a message that gives the FlowKit
   name. Examples: `distinctUntilChanged` is `removeDuplicates()`, `startWith` is `onStart`,
   `withLatestFrom` is `combineLatest`, `share(replay:)` is `asSharedFlow`, `sink` is `collect`,
@@ -42,10 +45,11 @@
 | Slice | `prefix(_:)`, `prefix(while:)`, `dropFirst(_:)`, `drop(while:)` |
 | Rate | `debounce(for:clock:)`, `throttle`, `sample`, `removeDuplicates()`, `removeDuplicates(by:)` |
 | Flatten | `flatMap`, `flatMap(maxConcurrent:)` (`Flow` only), `flatMapLatest`, `mapLatest`, `transformLatest` |
-| Combine | `zip`, `combineLatest` (up to six flows), `Flow.merge(_:)` |
+| Combine | `zip`, `combineLatest` (up to six flows, plus array overloads `Flow.combineLatest(_:)` and `ThrowingFlow.combineLatest(_:)`), `Flow.merge(_:)` |
 | Lifecycle | `onStart`, `onEach`, `onCompletion`, `onEmpty` |
+| Context | `flowOn(_ executor:)`, `flowOn(priority:)` |
 | Errors | `catch`, `retry`, `retryWhen` (all `ThrowingFlow` only), `timeout(for:clock:)` |
-| Buffer | `buffer(size:policy:)`, `bufferUnbounded()`, `keepingLatest()` (all `Flow` only) |
+| Buffer | `buffer(size:policy:)`, `bufferUnbounded()`, `keepingLatest()` |
 | Terminal | `collect`, `first`, `toArray`, `last`, `count`, `reduce`, `exactlyOne`, `collectLatest`, `contains(where:)`, `allSatisfy` |
 
 Which operators return early:
@@ -65,9 +69,12 @@ Which operators return early:
 | `flatMapLatest`, `mapLatest`, `transformLatest` | Cancel the previous inner work when a new value comes | Inner only |
 | `timeout(for:clock:)` | Throws `FlowTimeoutError` when the gap between values (and before the first) is too long. On `Flow` it returns a `ThrowingFlow` | Yes, on timeout |
 
-`contains(where:)`, `allSatisfy(_:)`, `toArray()`, `last()`, `count()`, `reduce`, `exactlyOne()`
-and `collectLatest` are on `Flow` only, not `ThrowingFlow`. `first()`, `first(where:)`,
-`prefix(_:)` and `prefix(while:)` are on both. `collect` is on both.
+Every terminal operator (`collect`, `first()`, `first(where:)`, `toArray()`, `last()`, `count()`,
+`reduce`, `exactlyOne()`, `collectLatest`, `contains(where:)` and `allSatisfy(_:)`) is on both
+`Flow` and `ThrowingFlow`. On `ThrowingFlow` they are `async throws`, and their predicates and
+accumulators can be `async` and can throw. `prefix(_:)` and `prefix(while:)` are also on both.
+`debounce` flushes its held value immediately when the upstream completes normally and drops it
+on error or cancellation.
 
 ```swift
 import Flow
@@ -124,9 +131,9 @@ func toThrowing(_ source: Flow<Int>) -> ThrowingFlow<Int> {
 
 - `Flow.flatMapLatest` takes a closure that returns a `Flow`. Put `catch` inside that closure, on
   the inner `ThrowingFlow`.
-- `combineLatest` takes at most five other flows. There is no overload for an array.
-- A `ThrowingFlow` has no `buffer`, `keepingLatest`, `asSharedFlow`, `asStateFlow` or the
-  `Flow`-only terminal operators above.
+- `flatMap(maxConcurrent:)` is on `Flow` only.
+- Tuple overloads of `combineLatest` take at most six flows. Use `Flow.combineLatest(_:)` or
+  `ThrowingFlow.combineLatest(_:)` with an array of homogeneous flows for more.
 
 ## callbackFlow and channelFlow
 
@@ -152,22 +159,32 @@ func locations(service: LocationService) -> Flow<Double> {
 - Both builders are cold. Every collector runs the block again with its own scope. For one
   shared registration, add `asSharedFlow` after the builder.
 - `trySend` does not suspend and returns `.enqueued`, `.dropped` or `.closed`. It is the call
-  to use inside a synchronous callback, on any thread.
-- `send` is `async`. It suspends only with `onBufferOverflow: .suspend` and a positive
-  `bufferCapacity`. Otherwise it is the same as `trySend`. Under `.suspend`, `trySend` buffers
-  without a bound and does not use a slot, so a callback bridge cannot get backpressure.
-- Defaults: `bufferCapacity: 64`, `onBufferOverflow: .dropOldest`. A capacity of zero or less
-  is unbounded.
+  to use inside a synchronous callback, on any thread. Under `.suspend` with a positive capacity
+  or `.rendezvous`, `trySend` returns `.dropped` when the buffer is full or no collector is
+  waiting.
+- `trySendBlocking(_:)` blocks the calling thread until buffer space is free or the channel
+  closes. Call it only from a thread outside the Swift cooperative pool, such as a dedicated
+  worker thread. Calling it from the cooperative pool can deadlock.
+- `send` is `async`. It suspends under `onBufferOverflow: .suspend` with a positive
+  `bufferCapacity`, and under `capacity: .rendezvous`. Otherwise it is the same as `trySend`.
+- Defaults for the `bufferCapacity:` overload: `bufferCapacity: 64`, `onBufferOverflow: .dropOldest`.
+  A `bufferCapacity` of zero or less is unbounded.
+- Named `ChannelCapacity` overloads take `capacity:`: `.rendezvous` (no buffer, each `send`
+  waits for the collector to receive), `.buffered(Int)` (zero or less behaves as `.rendezvous`),
+  `.conflated` (capacity 1, `.dropOldest`) and `.unlimited`. On the `capacity:` overload,
+  `onBufferOverflow` defaults to `.suspend`.
 - `.dropOldest` keeps the newest values. Capacity 1 conflates a signal such as a location.
   `.dropLatest` keeps the buffered values and discards the new one, and `trySend` returns
-  `.dropped`. `.suspend` backs up a producer that calls `send`.
-- `isClosedForSend` is `true` once the flow has ended. `trySend` and `send` then return `.closed`
-  and do not deliver the value.
+  `.dropped`. `.suspend` backs up a producer that calls `send` or `trySendBlocking`.
+- `isClosedForSend` is `true` once the flow has ended. `trySend`, `trySendBlocking` and `send`
+  then return `.closed` and do not deliver the value.
 - `awaitClose(onClose)` suspends until the collector cancels, the collection ends or the
   block calls `close()`. Then it runs `onClose` one time. `onClose` is synchronous and `@Sendable`.
-- A `callbackFlow` block must end on `awaitClose` (or call `close()`). In debug builds an
-  assertion fails if it returns without one of them. In release builds there is no check. The
-  block returns, the flow completes at once, and the callback fires into a closed channel.
+- A `callbackFlow` block must end on `awaitClose` (or call `close()`). If it returns without
+  one of them, debug builds trip an assertion, and release builds log a fault (`os.Logger.fault`
+  on Apple platforms, `stderr` on Linux and Android). Pass `onMissingAwaitClose:` to test or
+  handle that case in both debug and release builds. The block still returns, the flow
+  completes at once, and callbacks fire into a closed channel.
 - A `channelFlow` block does not need `awaitClose`. The flow completes when the block
   returns. Use it for a producer that is `async` and not a callback bridge.
 - A `callbackFlow` that emits and then parks on `awaitClose` never completes. `toArray()`,
@@ -234,14 +251,17 @@ func chunks() -> ThrowingFlow<Data> {
   an error, and an error the block throws while it tears down is dropped.
 - `Flow.callbackFlow` and `ProducerScope` have no `close(throwing:)`. A `Flow` cannot fail.
   To end a `Flow` bridge on an error, call `close()`. The error is lost.
-- A `ThrowingFlow` has no `asSharedFlow`. To share a failing bridge, call `catch` first. It
-  returns a `Flow`: `bridge.catch { _, _ in }.asSharedFlow(replay: 1)`.
+- `ThrowingFlow.asSharedFlow` returns `any ThrowingSharedFlow<Element>` and
+  `ThrowingFlow.asStateFlow` returns `any ThrowingStateFlow<Element>`. Collect them with
+  `asThrowingFlow()`. An upstream failure is cached and rethrown to every current and future
+  collector. To turn a failing source into a non-failing hot flow, call `catch` first:
+  `bridge.catch { _, _ in }.asSharedFlow(replay: 1)`.
 
 ## Hot flows
 
 | Type | Holds | New collector receives | Completes |
 |---|---|---|---|
-| `MutableStateFlow(initial)` | One current value, read and written synchronously through `value` | The current value, then each distinct change | Only after `close()` |
+| `MutableStateFlow(initial)` | One current value, read and written synchronously through `value` | The current value, then each update (equal values dropped when `Equatable` or matching `isEquivalent`) | Only after `close()` |
 | `MutableSharedFlow(replay: n)` | The last `n` values | The replay, then new values | Only after `close()` |
 
 ```swift
@@ -263,12 +283,16 @@ func hotFlows() async {
 }
 ```
 
-- `MutableStateFlow` needs `Element: Equatable`. Setting an equal value does nothing.
-  Collectors do not see it. `send(_:)` is synchronous. Do not write `await state.send(x)`.
-  Use `update`, `getAndUpdate`, `updateAndGet` or `compareAndSet` for read-modify-write.
-- `StateFlow` and `SharedFlow` are read-only protocols. Expose `any StateFlow<T>` from a type
-  and keep the mutable flow private. `asStateFlow()` and `asSharedFlow()` with no arguments on a
-  mutable flow give the read-only view.
+- `StateFlow`, `MutableStateFlow` and `asStateFlow` accept any `Element: Sendable`. When
+  `Element: Equatable`, setting an equal value does nothing and collectors do not see it.
+  For non-`Equatable` elements every write emits by default, or pass an `isEquivalent`
+  predicate. `compareAndSet` requires `Element: Equatable`. `send(_:)` is synchronous. Do not
+  write `await state.send(x)`. Use `update`, `getAndUpdate`, `updateAndGet` or `compareAndSet`
+  for read-modify-write.
+- `StateFlow`, `SharedFlow`, `ThrowingStateFlow` and `ThrowingSharedFlow` are read-only
+  protocols. Expose `any StateFlow<T>` from a type and keep the mutable flow private.
+  `asStateFlow()` and `asSharedFlow()` with no arguments on a mutable flow give the read-only
+  view.
 - `MutableSharedFlow.emit` sends only to the collectors attached at that time. With
   `replay: 0`, a value emitted before a collector attaches is lost.
 - `MutableSharedFlow.tryEmit(_:)` does the same work as `emit` with no `await`. Call it from a
@@ -298,8 +322,13 @@ func hotFlows() async {
   the returned flow. That flow can be collected one time. A second collection completes at
   once with no values. Release the flow without a collection, or cancel the collecting
   task, to remove the subscriber. A state flow gives the value from the time of
-  registration first. A shared flow with a replay gives the replay first. There is no
-  `onSubscription` operator. Use `subscribed()`.
+  registration first. A shared flow with a replay gives the replay first.
+- `SharedFlow.onSubscription` runs an async action after each collector is registered and before
+  any shared values are delivered. Overloads take `() async -> Void` or
+  `(Collector<Element>) async -> Void` (to emit an initial value before shared emissions).
+  Because registration happens first, an event emitted from the hook on `replay: 0` is not lost.
+  Use `subscribed()` when you need registration to happen synchronously before spawning a
+  collecting task.
 - `close()` also ends a collection of a `subscribed()` flow, after the values already sent to
   it. `subscribed()` on a closed `MutableSharedFlow` gives a flow that completes at once with
   no values. On a closed `MutableStateFlow` it gives the last value and then completes.
@@ -339,10 +368,14 @@ func makeResults(
 }
 ```
 
-- `asStateFlow(initialValue:strategy:clock:)` and `asSharedFlow(replay:strategy:clock:)` are
-  on `Flow` only. `asStateFlow` needs `Element: Equatable`. A `ThrowingFlow` must `catch`
-  first. They share one upstream collection between collectors. The flows they return have no
-  `close()`. The sharing strategy owns their lifetime.
+- `asStateFlow(initialValue:strategy:clock:)` and `asSharedFlow(replay:strategy:clock:)` work on
+  both `Flow` and `ThrowingFlow`. On `Flow` they return `any StateFlow<Element>` and
+  `any SharedFlow<Element>`. On `ThrowingFlow` they return `any ThrowingStateFlow<Element>` and
+  `any ThrowingSharedFlow<Element>`, which rethrow any upstream failure to all current and
+  future collectors. `asStateFlow` drops consecutive equal values automatically when
+  `Element: Equatable`, and accepts any `Element: Sendable` with an optional `isEquivalent`
+  predicate. They share one upstream collection between collectors. The flows they return have
+  no `close()`. The sharing strategy owns their lifetime.
 - `.eager` starts at once. `.lazy` starts on the first collector and does not stop.
   `.whileSubscribed(stopTimeout:replayExpiration:)` is the default. Both durations
   default to `.zero`. The upstream then stops when the last collector leaves.
@@ -356,7 +389,7 @@ func makeResults(
   `.dropOldest` and `.dropLatest` drop values.
 - `bufferUnbounded()` never drops and never suspends. `keepingLatest()` keeps only the newest
   value for a slow collector. `buffer(size:policy:)`, `bufferUnbounded()` and `keepingLatest()`
-  are on `Flow` only.
+  work on both `Flow` and `ThrowingFlow`.
 
 ## Sendable and isolation
 
@@ -401,5 +434,5 @@ final class Tracker: @unchecked Sendable {
 | Real time in a test | `try await Task.sleep(for: .milliseconds(300))` | `await clock.advance(by: .milliseconds(300))` with a `TestClock` |
 | Callback bridge with no teardown | `callbackFlow { scope in register { scope.trySend($0) } }` | End the block with `await scope.awaitClose { unregister() }` |
 | Failure from a callback bridge | `Flow<Result<Data, any Error>>.callbackFlow { ... }` and unwrap downstream | `ThrowingFlow<Data>.callbackFlow` and `scope.close(throwing: error)` |
-| Share by collecting twice | Two `collect` calls on one cold `Flow` | Two runs of the body. `asSharedFlow` and `asStateFlow` are on `Flow` only. A `ThrowingFlow` must `catch` first. |
+| Share by collecting twice | Two `collect` calls on one cold `Flow` | Two runs of the body. Use `asSharedFlow` or `asStateFlow` (on `Flow` or `ThrowingFlow`), or `catch` first for a non-failing hot flow. |
 | `catch` after `flatMapLatest` on a `ThrowingFlow` | `.mapThrowing { $0 }.flatMapLatest { ... }.catch { ... }` | Use the `Flow` overload of `flatMapLatest` and `catch` inside the closure. |

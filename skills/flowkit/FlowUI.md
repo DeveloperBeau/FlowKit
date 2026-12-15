@@ -26,9 +26,11 @@ are `@MainActor`, and their action closures run on the main actor. `Flow(observi
   again many times. Keep the flow in a model that lives longer than the view.
 - Every value goes through `MainActor.run` in the controller `collect`. The action runs on the main
   actor, so a slow action slows the flow. Add `keepingLatest()` before it for a fast source.
-- `Flow(observing:)` needs a `Sendable` key path. The compiler does not make `KeyPath` `Sendable`, so
-  add `extension KeyPath: @retroactive @unchecked Sendable {}` in your module. Change the observed
-  property on the same actor that observes it. A change from another actor can be missed.
+- `Flow(observing:)` needs a `Sendable` key path. Plain key path literals like `\.count` work
+  directly without a retroactive `Sendable` conformance. Change the observed property on the same
+  actor that observes it. A change from another actor can be missed.
+- `@CollectedState`, `ObservedStateFlow`, and controller `collect(_:)` accept any
+  `StateFlow<Element>` where `Element: Sendable`. `Equatable` is not required.
 
 ## SwiftUI
 
@@ -82,10 +84,6 @@ struct ToastView: View {
 ```swift
 import Observation
 import FlowUI
-
-// Flow(observing:) needs a Sendable key path, and the compiler does not make
-// KeyPath Sendable. This retroactive conformance is safe: key paths are immutable.
-extension KeyPath: @retroactive @unchecked Sendable {}
 
 @Observable
 final class Counter: @unchecked Sendable {
