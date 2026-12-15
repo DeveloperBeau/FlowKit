@@ -579,4 +579,36 @@ struct ThrowingChannelFlowTests {
         try #require(await producerCancelled.fires(safetyNet: .seconds(5)), "the busy producer was never cancelled")
         try #require(await task.returns(safetyNet: .seconds(5)), "the collection never ended")
     }
+
+    @Test("ThrowingFlow.callbackFlow invokes onMissingAwaitClose when block returns without awaitClose or close")
+    func throwingCallbackFlowMissingAwaitCloseHookFires() async {
+        let missingCount = Mutex(0)
+        let flow = ThrowingFlow<Int>.callbackFlow(onMissingAwaitClose: {
+            missingCount.withLock { $0 += 1 }
+        }) { scope in
+            scope.trySend(1)
+        }
+        _ = await collected(flow)
+        #expect(missingCount.withLock { $0 } == 1)
+    }
+
+    @Test("ThrowingFlow.callbackFlow does not invoke onMissingAwaitClose when closed or throwing")
+    func throwingCallbackFlowMissingAwaitCloseHookSilentWhenClosedOrThrowing() async {
+        let missingCount = Mutex(0)
+        let closing = ThrowingFlow<Int>.callbackFlow(onMissingAwaitClose: {
+            missingCount.withLock { $0 += 1 }
+        }) { scope in
+            scope.close()
+        }
+        _ = await collected(closing)
+
+        let throwing = ThrowingFlow<Int>.callbackFlow(onMissingAwaitClose: {
+            missingCount.withLock { $0 += 1 }
+        }) { _ in
+            throw BridgeError.failed(1)
+        }
+        _ = await collected(throwing)
+
+        #expect(missingCount.withLock { $0 } == 0)
+    }
 }

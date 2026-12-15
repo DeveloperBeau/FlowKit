@@ -1,4 +1,7 @@
 internal import Foundation
+#if canImport(os)
+internal import os
+#endif
 public import FlowSharedModels
 
 /// The outcome of a non-suspending ``ProducerScope/trySend(_:)``.
@@ -75,7 +78,7 @@ public struct ProducerScope<Element: Sendable>: Sendable {
     ///
     /// With `onBufferOverflow: .suspend` and a positive `bufferCapacity`, this
     /// suspends while the channel already holds `bufferCapacity` unconsumed
-    /// values and resumes once the collector has processed one — a slow
+    /// values and resumes once the collector has processed one, so a slow
     /// downstream pauses the producer instead of losing values. Under the
     /// dropping policies or an unbounded channel it behaves exactly like
     /// ``trySend(_:)`` and never suspends.
@@ -86,7 +89,7 @@ public struct ProducerScope<Element: Sendable>: Sendable {
     /// - Parameter value: The value to deliver downstream.
     /// - Returns: ``ChannelSendResult/enqueued`` when buffered;
     ///   ``ChannelSendResult/dropped`` when a dropping policy discarded it;
-    ///   ``ChannelSendResult/closed`` when the channel was already closed —
+    ///   ``ChannelSendResult/closed`` when the channel was already closed,
     ///   including a ``close()`` racing the send, and cancellation of the
     ///   producer before or while the send was suspended. A `.closed` send
     ///   never delivers its value.
@@ -124,9 +127,9 @@ public struct ProducerScope<Element: Sendable>: Sendable {
         continuation.finish()
     }
 
-    /// Suspends the producer block until the flow closes — because the
+    /// Suspends the producer block until the flow closes because the
     /// collector cancelled, the collection finished, or ``close()`` was
-    /// called — then runs `onClose` for teardown (unregister the callback,
+    /// called, then runs `onClose` for teardown (unregister the callback,
     /// stop the delegate). Runs `onClose` exactly once.
     ///
     /// A `callbackFlow` block that registers a callback must end on
@@ -151,8 +154,8 @@ public struct ProducerScope<Element: Sendable>: Sendable {
     }
 
     /// Marks the channel closed and wakes a parked ``awaitClose(_:)``. Called
-    /// from the stream's termination, the collector loop, and cancellation —
-    /// idempotent, so the parked block resumes exactly once no matter how many
+    /// from the stream's termination, the collector loop, and cancellation.
+    /// Idempotent, so the parked block resumes exactly once no matter how many
     /// of those fire.
     @usableFromInline
     internal func markClosed() {
@@ -183,8 +186,8 @@ extension Flow {
     ///   - bufferCapacity: How many unconsumed values the channel holds.
     ///     Zero or negative means unbounded.
     ///   - onBufferOverflow: What a full buffer does with a new value.
-    ///     `.dropOldest` (the default) evicts the oldest, keeping the newest —
-    ///     the right choice for conflatable signals like location updates.
+    ///     `.dropOldest` (the default) evicts the oldest, keeping the newest,
+    ///     which is the right choice for conflatable signals like location updates.
     ///     `.dropLatest` discards the incoming value. `.suspend` gives true
     ///     producer backpressure through ``ProducerScope/send(_:)``, which
     ///     suspends while `bufferCapacity` values are unconsumed; the
@@ -241,27 +244,53 @@ extension Flow {
     /// from it, and end the block on ``ProducerScope/awaitClose(_:)`` to
     /// unregister when the flow tears down.
     ///
-    /// In debug builds this asserts the block parked on `awaitClose` (or
-    /// closed), catching the bug where a callback is registered but the block
-    /// returns immediately, leaving the callback firing into a dead channel.
+    /// When the block returns without calling `awaitClose` or `close`, this
+    /// invokes `onMissingAwaitClose` if provided, or otherwise logs a fault
+    /// diagnostic in every build and triggers an assertion in debug builds.
     public static func callbackFlow(
         bufferCapacity: Int = 64,
         onBufferOverflow: BufferOverflow = .dropOldest,
+        onMissingAwaitClose: (@Sendable () -> Void)? = nil,
         _ block: @escaping @Sendable (ProducerScope<Element>) async -> Void
     ) -> Flow<Element> {
         channelFlow(bufferCapacity: bufferCapacity, onBufferOverflow: onBufferOverflow) { scope in
             await block(scope)
-            assert(
-                scope.closeState.withLock { $0.awaitCloseInvoked || $0.isClosed },
-                "callbackFlow block returned without calling awaitClose or close; a callback bridge must keep the flow alive until it is torn down"
-            )
+            let properlyClosed = scope.closeState.withLock { $0.awaitCloseInvoked || $0.isClosed }
+            if !properlyClosed {
+                handleMissingAwaitClose(hook: onMissingAwaitClose)
+            }
         }
+    }
+}
+
+private let missingAwaitCloseMessage =
+    "callbackFlow block returned without calling awaitClose or close; a callback bridge must keep the flow alive until it is torn down"
+
+internal func handleMissingAwaitClose(hook: (@Sendable () -> Void)?) {
+    if let hook {
+        hook()
+        return
+    }
+    reportMissingAwaitCloseDiagnostic()
+    assert(false, missingAwaitCloseMessage)
+}
+
+private func reportMissingAwaitCloseDiagnostic() {
+    #if canImport(os)
+    if #available(macOS 11.0, iOS 14.0, tvOS 14.0, watchOS 7.0, *) {
+        let logger = Logger(subsystem: "FlowKit", category: "callbackFlow")
+        logger.fault("\(missingAwaitCloseMessage, privacy: .public)")
+        return
+    }
+    #endif
+    if let data = "[FlowKit fault] \(missingAwaitCloseMessage)\n".data(using: .utf8) {
+        try? FileHandle.standardError.write(contentsOf: data)
     }
 }
 
 /// Maps a capacity and overflow policy to an `AsyncStream` buffering policy.
 /// `.suspend` maps to unbounded storage: the `SendGate` is what enforces the
-/// capacity, by suspending `send` — a bounded stream policy here would
+/// capacity, by suspending `send`, because a bounded stream policy here would
 /// silently drop values instead of backpressuring.
 internal func channelBufferingPolicy<Element>(
     capacity: Int,

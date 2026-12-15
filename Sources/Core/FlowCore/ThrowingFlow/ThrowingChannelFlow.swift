@@ -81,19 +81,22 @@ extension ThrowingFlow {
     /// Register the callback, ``ThrowingProducerScope/trySend(_:)`` from it,
     /// report a failure with ``ThrowingProducerScope/close(throwing:)``, and
     /// end the block on ``ThrowingProducerScope/awaitClose(_:)`` to unregister
-    /// when the flow tears down. In debug builds this asserts that a block
-    /// which returns has parked on `awaitClose` or closed.
+    /// when the flow tears down. When the block returns without calling
+    /// `awaitClose` or `close`, this invokes `onMissingAwaitClose` if provided,
+    /// or otherwise logs a fault diagnostic in every build and triggers an
+    /// assertion in debug builds.
     public static func callbackFlow(
         bufferCapacity: Int = 64,
         onBufferOverflow: BufferOverflow = .dropOldest,
+        onMissingAwaitClose: (@Sendable () -> Void)? = nil,
         _ block: @escaping @Sendable (ThrowingProducerScope<Element>) async throws -> Void
     ) -> ThrowingFlow<Element> {
         channelFlow(bufferCapacity: bufferCapacity, onBufferOverflow: onBufferOverflow) { scope in
             try await block(scope)
-            assert(
-                scope.base.closeState.withLock { $0.awaitCloseInvoked || $0.isClosed },
-                "callbackFlow block returned without calling awaitClose or close; a callback bridge must keep the flow alive until it is torn down"
-            )
+            let properlyClosed = scope.base.closeState.withLock { $0.awaitCloseInvoked || $0.isClosed }
+            if !properlyClosed {
+                handleMissingAwaitClose(hook: onMissingAwaitClose)
+            }
         }
     }
 }
