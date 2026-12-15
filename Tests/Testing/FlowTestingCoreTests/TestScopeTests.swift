@@ -73,9 +73,9 @@ struct TestScopeTests {
         }
         try await TestScope.run(clock: TestClock()) { scope in
             _ = try await scope.test(flow)
-            await collecting.wait()
+            try #require(await collecting.fires(safetyNet: .seconds(5)), "the flow never started collecting")
         }
-        await cancelled.wait()
+        try #require(await cancelled.fires(safetyNet: .seconds(5)), "collection was never cancelled when the block exited")
         #expect(cancelled.hasFired)
     }
 

@@ -37,13 +37,13 @@ struct FlowLaunchTests {
         _ = flow.launch(in: scope)
 
         // launch registers the task synchronously before returning, so the count
-        // is already 1 here — no need to sleep and race it.
+        // is already 1 here; no need to sleep and race it.
         #expect(scope.activeTaskCount == 1)
         scope.cancel()
     }
 
     @Test("cancelling the scope cancels the launched flow")
-    func cancellingScopeCancelsFlow() async {
+    func cancellingScopeCancelsFlow() async throws {
         let scope = FlowScope()
         let wasCancelled = Signal()
         let started = Signal()
@@ -56,7 +56,7 @@ struct FlowLaunchTests {
 
         let task = flow.launch(in: scope)
         // Cancel a running task, not a not-yet-started one.
-        await started.wait()
+        try #require(await started.fires(safetyNet: .seconds(5)), "launched flow never started")
         scope.cancel()
         await task.value
 

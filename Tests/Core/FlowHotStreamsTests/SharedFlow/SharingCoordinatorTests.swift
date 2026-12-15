@@ -81,7 +81,7 @@ struct SharingCoordinatorTests {
         #expect(!upstreamStopped.hasFired, "the stop must not fire before the timeout elapses")
 
         await clock.advance(by: .seconds(5))
-        await upstreamStopped.wait()
+        try #require(await upstreamStopped.fires(safetyNet: .seconds(5)), "upstream never stopped after timeout")
         #expect(upstreamStopped.hasFired)
         await coordinator.deactivate()
     }
@@ -139,7 +139,7 @@ struct SharingCoordinatorTests {
         #expect(!upstreamStopped.hasFired, "the fresh timeout has not elapsed yet")
 
         await clock.advance(by: .seconds(2))
-        await upstreamStopped.wait()
+        try #require(await upstreamStopped.fires(safetyNet: .seconds(5)), "upstream never stopped after fresh timeout")
         #expect(upstreamStopped.hasFired)
         await coordinator.deactivate()
     }

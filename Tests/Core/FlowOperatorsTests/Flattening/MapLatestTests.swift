@@ -29,11 +29,11 @@ struct MapLatestTests {
             try await upstream.waitForSubscribers(1)
 
             await upstream.emit(1)
-            await firstStarted.wait()
+            try #require(await firstStarted.fires(safetyNet: .seconds(5)), "first mapLatest transform never started")
             await upstream.emit(2)
 
             try await tester.expectValue("done-2")
-            await firstCancelled.wait()
+            try #require(await firstCancelled.fires(safetyNet: .seconds(5)), "first mapLatest transform was never cancelled")
             #expect(firstCancelled.hasFired)
         }
     }
@@ -49,7 +49,7 @@ struct MapLatestTests {
         let upstream = Flow<Int> { collector in
             for value in 1...3 {
                 await collector.emit(value)
-                await observed.wait(atLeast: value)
+                #expect(await observed.records(atLeast: value, safetyNet: .seconds(5)), "downstream never observed mapped value \(value)")
             }
         }
         await upstream.mapLatest { $0 * 10 }.collect { value in

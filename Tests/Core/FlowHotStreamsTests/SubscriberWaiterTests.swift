@@ -60,12 +60,12 @@ enum HotStream: String, CaseIterable, Sendable, CustomTestStringConvertible {
 
         /// Attaches a collector and returns it once registered, so the count
         /// is known to include it. Cancel the task to detach it.
-        func attach() async -> Task<Void, Never> {
+        func attach() async throws -> Task<Void, Never> {
             let registered = Signal()
             let collect = collect
             let task = Task { await collect { _ in registered.fire() } }
             collectors.withLock { $0.append(task) }
-            await registered.wait()
+            try #require(await registered.fires(safetyNet: .seconds(5)), "collector never registered")
             return task
         }
 
@@ -96,7 +96,7 @@ struct SubscriberWaiterTests {
             let none = startWaiter { try await subject.waitAtLeast(0) }
             #expect(await none.returned.fires(), "wait for 0 did not return on an empty stream")
 
-            _ = await subject.attach()
+            _ = try await subject.attach()
             let exact = startWaiter { try await subject.waitAtLeast(1) }
             #expect(await exact.returned.fires(), "wait for 1 did not return with exactly 1 attached")
         }
@@ -105,11 +105,11 @@ struct SubscriberWaiterTests {
     @Test("waitForSubscribers suspends until enough collectors attach", arguments: HotStream.allCases)
     func atLeastSuspendsThenResumes(stream: HotStream) async throws {
         try await stream.withSubject { subject in
-            _ = await subject.attach()
+            _ = try await subject.attach()
             let waiter = startWaiter { try await subject.waitAtLeast(2) }
             #expect(!(await waiter.returned.firesWithinHops()), "returned with 1 of 2 collectors")
 
-            _ = await subject.attach()
+            _ = try await subject.attach()
             #expect(await waiter.returned.fires(), "did not return once the second collector attached")
         }
     }
@@ -121,7 +121,7 @@ struct SubscriberWaiterTests {
             let oneToo = startWaiter { try await subject.waitAtLeast(1) }
             let three = startWaiter { try await subject.waitAtLeast(3) }
 
-            _ = await subject.attach()
+            _ = try await subject.attach()
             #expect(await one.returned.fires(), "first waiter for 1 stayed parked")
             #expect(await oneToo.returned.fires(), "second waiter for 1 stayed parked")
             #expect(!(await three.returned.firesWithinHops()), "waiter for 3 returned with 1 collector")
@@ -135,7 +135,7 @@ struct SubscriberWaiterTests {
             let empty = startWaiter { try await subject.waitAtMost(0) }
             #expect(await empty.returned.fires(), "atMost 0 did not return on an empty stream")
 
-            _ = await subject.attach()
+            _ = try await subject.attach()
             let exact = startWaiter { try await subject.waitAtMost(1) }
             #expect(await exact.returned.fires(), "atMost 1 did not return with exactly 1 attached")
         }
@@ -144,8 +144,8 @@ struct SubscriberWaiterTests {
     @Test("waitForSubscribers(atMost:) suspends until collectors detach", arguments: HotStream.allCases)
     func atMostSuspendsThenResumes(stream: HotStream) async throws {
         try await stream.withSubject { subject in
-            let first = await subject.attach()
-            let second = await subject.attach()
+            let first = try await subject.attach()
+            let second = try await subject.attach()
             let toOne = startWaiter { try await subject.waitAtMost(1) }
             let toZero = startWaiter { try await subject.waitAtMost(0) }
             #expect(!(await toOne.returned.firesWithinHops()), "returned with 2 attached")

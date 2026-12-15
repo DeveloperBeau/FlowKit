@@ -27,7 +27,7 @@ private struct ObservableUpstream: Sendable {
 @Suite("whileSubscribed default stop timeout")
 struct WhileSubscribedDefaultTests {
     @Test("asSharedFlow default strategy stops upstream immediately when last subscriber leaves")
-    func sharedFlowDefaultStopsImmediately() async {
+    func sharedFlowDefaultStopsImmediately() async throws {
         let clock = TestClock()
         let upstream = ObservableUpstream()
         let shared = upstream.flow().asSharedFlow(clock: clock)
@@ -35,19 +35,22 @@ struct WhileSubscribedDefaultTests {
         let subscriber = Task {
             await shared.asFlow().collect { _ in }
         }
-        await upstream.started.wait()
+        try #require(await upstream.started.fires(safetyNet: .seconds(5)), "shared upstream never started")
         #expect(upstream.started.hasFired)
 
         subscriber.cancel()
         // With a zero default stop timeout the upstream must be cancelled
         // without any clock advancement.
-        await upstream.stopped.wait()
+        try #require(
+            await upstream.stopped.fires(safetyNet: .seconds(5)),
+            "shared upstream never stopped after last subscriber left"
+        )
         #expect(upstream.stopped.hasFired)
         #expect(clock.sleeperCount == 0, "a zero stop timeout must never register a sleeper")
     }
 
     @Test("asStateFlow default strategy stops upstream immediately when last subscriber leaves")
-    func stateFlowDefaultStopsImmediately() async {
+    func stateFlowDefaultStopsImmediately() async throws {
         let clock = TestClock()
         let upstream = ObservableUpstream()
         let state = upstream.flow().asStateFlow(initialValue: 0, clock: clock)
@@ -55,11 +58,14 @@ struct WhileSubscribedDefaultTests {
         let subscriber = Task {
             await state.asFlow().collect { _ in }
         }
-        await upstream.started.wait()
+        try #require(await upstream.started.fires(safetyNet: .seconds(5)), "state upstream never started")
         #expect(upstream.started.hasFired)
 
         subscriber.cancel()
-        await upstream.stopped.wait()
+        try #require(
+            await upstream.stopped.fires(safetyNet: .seconds(5)),
+            "state upstream never stopped after last subscriber left"
+        )
         #expect(upstream.stopped.hasFired)
         #expect(clock.sleeperCount == 0, "a zero stop timeout must never register a sleeper")
     }
@@ -76,7 +82,7 @@ struct WhileSubscribedDefaultTests {
         let subscriber = Task {
             await shared.asFlow().collect { _ in }
         }
-        await upstream.started.wait()
+        try #require(await upstream.started.fires(safetyNet: .seconds(5)), "shared upstream never started")
 
         subscriber.cancel()
         // The delayed stop registers its sleep on the strategy clock instead
@@ -85,7 +91,10 @@ struct WhileSubscribedDefaultTests {
         #expect(!upstream.stopped.hasFired, "the stop must wait for the timeout")
 
         await clock.advance(by: .seconds(5))
-        await upstream.stopped.wait()
+        try #require(
+            await upstream.stopped.fires(safetyNet: .seconds(5)),
+            "shared upstream never stopped after stop timeout elapsed"
+        )
         #expect(upstream.stopped.hasFired)
     }
 }

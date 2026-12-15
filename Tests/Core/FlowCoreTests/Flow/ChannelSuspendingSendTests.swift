@@ -24,7 +24,7 @@ struct ChannelSuspendingSendTests {
     // MARK: - Success
 
     @Test("send suspends the producer while the buffer is full and delivers in order")
-    func sendBackpressuresProducer() async {
+    func sendBackpressuresProducer() async throws {
         // Orderable event log: the producer records after each send returns,
         // the consumer records as it processes. With capacity 1 the second
         // send may only return after the consumer has processed the first value.
@@ -48,7 +48,7 @@ struct ChannelSuspendingSendTests {
             }
         }
 
-        await log.wait { $0.contains("sent-1:enqueued") }
+        try #require(await log.records(safetyNet: .seconds(5)) { $0.contains("sent-1:enqueued") }, "first send never enqueued")
         await settle()
         #expect(
             !log.elements.contains { $0.hasPrefix("sent-2") },
@@ -56,7 +56,7 @@ struct ChannelSuspendingSendTests {
         )
 
         releaseFirst.fire()
-        await log.wait { $0.contains { $0.hasPrefix("sent-2") } }
+        try #require(await log.records(safetyNet: .seconds(5)) { $0.contains { $0.hasPrefix("sent-2") } }, "second send never resumed")
         let entries = log.elements
         let consumedFirst = entries.firstIndex(of: "consumed-1")
         let sentSecond = entries.firstIndex(of: "sent-2:enqueued")
@@ -95,7 +95,7 @@ struct ChannelSuspendingSendTests {
     // MARK: - Misuse
 
     @Test("send after close returns .closed and delivers nothing")
-    func sendAfterClose() async {
+    func sendAfterClose() async throws {
         let afterCloseResult = Recorder<ChannelSendResult>()
         let flow = Flow<Int>.channelFlow(bufferCapacity: 1, onBufferOverflow: .suspend) { scope in
             await scope.send(1)
@@ -105,14 +105,14 @@ struct ChannelSuspendingSendTests {
         }
         let received = await collectAll(flow)
         #expect(received == [1])
-        await afterCloseResult.wait(atLeast: 1)
+        try #require(await afterCloseResult.records(atLeast: 1, safetyNet: .seconds(5)), "send after close never recorded result")
         #expect(afterCloseResult.last == .closed, "send after close is rejected, not buffered")
     }
 
     // MARK: - Fuzz / adversarial
 
     @Test("cancellation racing a suspended send unblocks the producer with .closed")
-    func cancellationUnblocksSuspendedSend() async {
+    func cancellationUnblocksSuspendedSend() async throws {
         let producerExited = Signal()
         let suspendedResult = Mutex<ChannelSendResult?>(nil)
         let firstDelivered = Signal()
@@ -138,10 +138,10 @@ struct ChannelSuspendingSendTests {
                 }
             }
         }
-        await firstDelivered.wait()
+        try #require(await firstDelivered.fires(safetyNet: .seconds(5)), "first value was never delivered")
 
         collector.cancel()
-        await producerExited.wait()
+        try #require(await producerExited.fires(safetyNet: .seconds(5)), "cancellation never unblocked the suspended producer")
         #expect(producerExited.hasFired, "cancellation must unblock the suspended producer")
         #expect(suspendedResult.withLock { $0 } == .closed, "a send interrupted by teardown reports .closed")
 
@@ -151,7 +151,7 @@ struct ChannelSuspendingSendTests {
     }
 
     @Test("send storm racing cancellation delivers nothing after termination and never wedges")
-    func sendStormRacingCancellation() async {
+    func sendStormRacingCancellation() async throws {
         for _ in 0..<25 {
             let producerExited = Signal()
             let received = Recorder<Void>()
@@ -171,14 +171,14 @@ struct ChannelSuspendingSendTests {
                     received.record(())
                 }
             }
-            await received.wait(atLeast: 1)
+            try #require(await received.records(atLeast: 1, safetyNet: .seconds(5)), "storm collector never received a value")
             collector.cancel()
             await collector.value
 
             // The producer must always exit: either it finished its sends or
             // a send observed the closed channel; a leaked continuation would
             // leave this wait parked.
-            await producerExited.wait()
+            try #require(await producerExited.fires(safetyNet: .seconds(5)), "storm producer never exited after cancellation")
             #expect(producerExited.hasFired, "producer must exit exactly once per teardown")
 
             let countAtTermination = received.count

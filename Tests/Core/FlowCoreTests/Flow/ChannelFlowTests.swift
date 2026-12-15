@@ -67,7 +67,7 @@ struct ChannelFlowTests {
     }
 
     @Test("awaitClose teardown runs when the collecting task is cancelled")
-    func awaitCloseRunsOnCancellation() async {
+    func awaitCloseRunsOnCancellation() async throws {
         let tornDown = Mutex(false)
         let started = Signal()
         let flow = Flow<Int>.callbackFlow { scope in
@@ -78,7 +78,7 @@ struct ChannelFlowTests {
         let task = Task {
             await flow.collect { _ in }
         }
-        await started.wait()
+        try #require(await started.fires(safetyNet: .seconds(5)), "callbackFlow producer never started")
         task.cancel()
         await task.value
         #expect(tornDown.withLock { $0 })
@@ -87,7 +87,7 @@ struct ChannelFlowTests {
     // MARK: - Buffering / backpressure
 
     @Test("dropOldest keeps the newest value: the last delivered is always the last sent")
-    func dropOldestConflates() async {
+    func dropOldestConflates() async throws {
         let gate = Gate()
         let burstDone = Signal()
         let received = Mutex<[Int]>([])
@@ -106,7 +106,7 @@ struct ChannelFlowTests {
                 received.withLock { $0.append(value) }
             }
         }
-        await burstDone.wait()
+        try #require(await burstDone.fires(safetyNet: .seconds(5)), "dropOldest producer burst never completed")
         await gate.open()
         await collecting.value
 
@@ -117,7 +117,7 @@ struct ChannelFlowTests {
     }
 
     @Test("dropLatest keeps the oldest value and discards newer ones when full")
-    func dropLatestKeepsOldest() async {
+    func dropLatestKeepsOldest() async throws {
         let gate = Gate()
         let received = Mutex<[Int]>([])
         let opened = Signal()
@@ -137,7 +137,7 @@ struct ChannelFlowTests {
                 received.withLock { $0.append(value) }
             }
         }
-        await opened.wait()
+        try #require(await opened.fires(safetyNet: .seconds(5)), "dropLatest producer never finished")
         await gate.open()
         await collecting.value
 
@@ -216,7 +216,7 @@ struct ChannelFlowTests {
     // MARK: - Fuzz / adversarial
 
     @Test("Teardown runs exactly once no matter how many close paths fire")
-    func teardownRunsExactlyOnce() async {
+    func teardownRunsExactlyOnce() async throws {
         let teardowns = Mutex(0)
         let started = Signal()
         let flow = Flow<Int>.callbackFlow { scope in
@@ -228,7 +228,7 @@ struct ChannelFlowTests {
             await scope.awaitClose { teardowns.withLock { $0 += 1 } }
         }
         let task = Task { await flow.collect { _ in } }
-        await started.wait()
+        try #require(await started.fires(safetyNet: .seconds(5)), "callbackFlow producer never started")
         task.cancel()
         await task.value
         #expect(teardowns.withLock { $0 } == 1, "onClose must run exactly once, never per close path")

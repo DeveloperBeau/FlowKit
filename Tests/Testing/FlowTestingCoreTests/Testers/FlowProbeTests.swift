@@ -56,7 +56,7 @@ struct FlowProbeTests {
             started.fire()
             try await probe.waitForValue { $0 == 1 }
         }
-        await started.wait()
+        try #require(await started.fires(safetyNet: .seconds(5)), "the waiter never started")
         waiter.cancel()
         await #expect(throws: CancellationError.self) { try await waiter.value }
 

@@ -68,7 +68,7 @@ struct StateFlowSyncValueTests {
     // MARK: - Misuse
 
     @Test("setting the value from inside a collector callback does not deadlock")
-    func setFromCollectorCallbackDoesNotDeadlock() async {
+    func setFromCollectorCallbackDoesNotDeadlock() async throws {
         let state = MutableStateFlow(0)
         let observed = Recorder<Int>()
 
@@ -85,9 +85,12 @@ struct StateFlowSyncValueTests {
 
         // Only set after the collector has replayed the initial value, so the
         // observed sequence is fully determined.
-        await observed.wait(atLeast: 1)
+        try #require(await observed.records(atLeast: 1, safetyNet: .seconds(5)), "collector never observed initial value")
         state.value = 1
-        await observed.wait { $0.contains(2) }
+        try #require(
+            await observed.records(safetyNet: .seconds(5)) { $0.contains(2) },
+            "collector never observed re-entrant value 2"
+        )
         #expect(observed.elements == [0, 1, 2], "the re-entrant set is delivered after the current one")
         #expect(state.value == 2)
         collector.cancel()
@@ -96,7 +99,7 @@ struct StateFlowSyncValueTests {
     // MARK: - Fuzz / adversarial
 
     @Test("multi-thread set storm: no torn reads, per-writer monotonic order, convergence")
-    func multiThreadSetStorm() async {
+    func multiThreadSetStorm() async throws {
         let writers = 8
         let iterations = 200
         let initial = WriterStamp(writer: -1, iteration: 0)
@@ -108,7 +111,7 @@ struct StateFlowSyncValueTests {
                 observed.record(value)
             }
         }
-        await observed.wait(atLeast: 1)
+        try #require(await observed.records(atLeast: 1, safetyNet: .seconds(5)), "collector never observed initial stamp")
 
         // Concurrent writers hammer the value from multiple threads; reader
         // tasks pull the sync getter the whole time.
@@ -139,7 +142,10 @@ struct StateFlowSyncValueTests {
         // Deterministic convergence point after the storm.
         let final = WriterStamp(writer: 99, iteration: 1)
         state.value = final
-        await observed.wait { $0.last == final }
+        try #require(
+            await observed.records(safetyNet: .seconds(5)) { $0.last == final },
+            "collector never converged on final stamp"
+        )
         #expect(state.value == final)
         #expect(observed.elements.last == final, "collectors converge on the final value")
 

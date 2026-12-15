@@ -28,7 +28,7 @@ struct UnboundedBufferTests {
             if value == 0 {
                 // Hold the first value until the producer has finished its
                 // whole burst, so everything else must sit in the buffer.
-                await produced.wait()
+                #expect(await produced.fires(safetyNet: .seconds(5)), "producer never finished burst while consumer held first value")
             }
             received.withLock { $0.append(value) }
         }
@@ -52,7 +52,7 @@ struct UnboundedBufferTests {
                 // The upstream completes while the consumer holds the first
                 // value; the four still-buffered values must follow before
                 // collect returns.
-                await produced.wait()
+                #expect(await produced.fires(safetyNet: .seconds(5)), "producer never completed while consumer held first value")
             }
             received.withLock { $0.append(value) }
         }
@@ -60,7 +60,7 @@ struct UnboundedBufferTests {
     }
 
     @Test("cancellation mid-drain stops promptly with no delivery after cancel")
-    func cancellationMidDrainStops() async {
+    func cancellationMidDrainStops() async throws {
         let source = Flow<Int> { collector in
             for value in 0..<100 {
                 await collector.emit(value)
@@ -76,7 +76,7 @@ struct UnboundedBufferTests {
                 if received.count >= 3 { await stopConsuming.wait() }
             }
         }
-        await received.wait(atLeast: 3)
+        try #require(await received.records(atLeast: 3, safetyNet: .seconds(5)), "bufferUnbounded never delivered 3 values before cancellation")
         collector.cancel()
         stopConsuming.fire()
         await collector.value

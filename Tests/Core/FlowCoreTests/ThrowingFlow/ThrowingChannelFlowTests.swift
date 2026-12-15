@@ -108,7 +108,7 @@ struct ThrowingChannelFlowTests {
     }
 
     @Test("A failure from a callback on another task wakes awaitClose and reaches the collector")
-    func failureFromAnotherTask() async {
+    func failureFromAnotherTask() async throws {
         let registered = Signal()
         let handle = Mutex<ThrowingProducerScope<Int>?>(nil)
         let teardowns = Mutex(0)
@@ -118,7 +118,7 @@ struct ThrowingChannelFlowTests {
             await scope.awaitClose { teardowns.withLock { $0 += 1 } }
         }
         let collecting = Task { await collected(flow) }
-        await registered.wait()
+        try #require(await registered.fires(safetyNet: .seconds(5)), "callbackFlow producer never registered")
         let scope = handle.withLock { $0 }
         scope?.trySend(5)
         scope?.close(throwing: BridgeError.failed(9))
@@ -150,7 +150,7 @@ struct ThrowingChannelFlowTests {
     // MARK: - Buffering / backpressure
 
     @Test("send suspends the producer while the buffer is full under .suspend")
-    func sendBackpressuresProducer() async {
+    func sendBackpressuresProducer() async throws {
         let log = Recorder<String>()
         let releaseFirst = Signal()
 
@@ -174,7 +174,7 @@ struct ThrowingChannelFlowTests {
             )
         }
 
-        await log.wait { $0.contains("sent-1:enqueued") }
+        try #require(await log.records(safetyNet: .seconds(5)) { $0.contains("sent-1:enqueued") }, "first send never enqueued")
         for _ in 0..<100 { await Task.yield() }
         #expect(
             !log.elements.contains { $0.hasPrefix("sent-2") },
@@ -194,7 +194,7 @@ struct ThrowingChannelFlowTests {
     }
 
     @Test("A failure wakes a producer suspended in send, which reports closed")
-    func failureUnblocksSuspendedSend() async {
+    func failureUnblocksSuspendedSend() async throws {
         let suspendedResult = Mutex<ChannelSendResult?>(nil)
         let firstDelivered = Signal()
         let handle = Mutex<ThrowingProducerScope<Int>?>(nil)
@@ -217,7 +217,7 @@ struct ThrowingChannelFlowTests {
                 }
             )
         }
-        await firstDelivered.wait()
+        try #require(await firstDelivered.fires(safetyNet: .seconds(5)), "first value never reached collector")
         handle.withLock { $0 }?.close(throwing: BridgeError.failed(4))
         release.fire()
         let outcome = await collecting.value
@@ -349,7 +349,7 @@ struct ThrowingChannelFlowTests {
     // MARK: - Cancellation and downstream failure
 
     @Test("Cancelling the collector runs onClose once and reports no error")
-    func cancellationTearsDownWithoutError() async {
+    func cancellationTearsDownWithoutError() async throws {
         let teardowns = Mutex(0)
         let started = Signal()
         let flow = ThrowingFlow<Int>.callbackFlow { scope in
@@ -358,7 +358,7 @@ struct ThrowingChannelFlowTests {
             await scope.awaitClose { teardowns.withLock { $0 += 1 } }
         }
         let task = Task { await collected(flow) }
-        await started.wait()
+        try #require(await started.fires(safetyNet: .seconds(5)), "callbackFlow producer never started")
         task.cancel()
         let outcome = await task.value
         #expect(teardowns.withLock { $0 } == 1)
@@ -366,7 +366,7 @@ struct ThrowingChannelFlowTests {
     }
 
     @Test("An error the producer raises because it was cancelled is not reported as a failure")
-    func failureAfterCancellationIsIgnored() async {
+    func failureAfterCancellationIsIgnored() async throws {
         let started = Signal()
         let handle = Mutex<ThrowingProducerScope<Int>?>(nil)
         let flow = ThrowingFlow<Int>.callbackFlow { scope in
@@ -376,7 +376,7 @@ struct ThrowingChannelFlowTests {
             throw BridgeError.teardown
         }
         let task = Task { await collected(flow) }
-        await started.wait()
+        try #require(await started.fires(safetyNet: .seconds(5)), "callbackFlow producer never started")
         task.cancel()
         let outcome = await task.value
         #expect(outcome.error == nil)
@@ -385,7 +385,7 @@ struct ThrowingChannelFlowTests {
     }
 
     @Test("A block that throws because its own work was cancelled does not fail the flow")
-    func cancelledBlockThrowIsIgnored() async {
+    func cancelledBlockThrowIsIgnored() async throws {
         let started = Signal()
         let flow = ThrowingFlow<Int>.channelFlow { _ in
             started.fire()
@@ -393,7 +393,7 @@ struct ThrowingChannelFlowTests {
             throw BridgeError.teardown
         }
         let task = Task { await collected(flow) }
-        await started.wait()
+        try #require(await started.fires(safetyNet: .seconds(5)), "channelFlow producer never started")
         task.cancel()
         let outcome = await task.value
         #expect(outcome.error == nil)

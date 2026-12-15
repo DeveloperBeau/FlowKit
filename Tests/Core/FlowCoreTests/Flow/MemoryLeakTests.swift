@@ -8,7 +8,7 @@ import FlowTestingCore
 @Suite("Memory safety")
 struct MemoryLeakTests {
     @Test("FlowScope releases captured resources after cancellation")
-    func scopeReleasesOnCancel() async {
+    func scopeReleasesOnCancel() async throws {
         final class Holder: @unchecked Sendable {
             let released: Signal
             init(released: Signal) { self.released = released }
@@ -26,17 +26,17 @@ struct MemoryLeakTests {
                 started.fire()
                 await parkUntilCancelled()
             }
-            await started.wait()
+            try #require(await started.fires(safetyNet: .seconds(5)), "launched task never started")
             scope.cancel()
             await task.value
         }
         // The task's captured holder is freed when its closure is released.
-        await released.wait()
+        try #require(await released.fires(safetyNet: .seconds(5)), "captured holder was never released")
         #expect(weakHolder == nil)
     }
 
     @Test("FlowScope deinit cancels in-flight tasks")
-    func scopeDeinitCancels() async {
+    func scopeDeinitCancels() async throws {
         let ranToCompletion = Signal()
         let started = Signal()
         do {
@@ -47,10 +47,10 @@ struct MemoryLeakTests {
                 ranToCompletion.fire()
             }
             // Ensure the task is running before the scope deinits.
-            await started.wait()
+            try #require(await started.fires(safetyNet: .seconds(5)), "launched task never started before scope deinit")
         }
         // The scope is gone; its deinit must have cancelled the parked body.
-        await ranToCompletion.wait()
+        try #require(await ranToCompletion.fires(safetyNet: .seconds(5)), "deinit never cancelled parked task")
         #expect(ranToCompletion.hasFired)
     }
 
@@ -61,7 +61,7 @@ struct MemoryLeakTests {
             // Completes immediately
         }
         // The task removes itself from the scope as the last step of its
-        // closure, so completion implies removal — no sleep needed.
+        // closure, so completion implies removal; no sleep needed.
         await task.value
         #expect(scope.activeTaskCount == 0)
     }

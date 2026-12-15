@@ -145,18 +145,18 @@ struct FlowReaderTests {
 
     @Test("Collection is cancelled when the block ends")
     func collectionCancelledOnBlockExit() async throws {
-        let cancelled = Gate()
+        let cancelled = Signal()
         let started = Gate()
         let flow = Flow<Int> { collector in
             await collector.emit(1)
             await started.open()
-            do { try await Task.sleep(for: .seconds(3600)) } catch { await cancelled.open() }
+            do { try await Task.sleep(for: .seconds(3600)) } catch { cancelled.fire() }
         }
         try await flow.probing { probe in
             try await probe.expectValue(1)
             await started.wait()
         }
-        await cancelled.wait()
+        try #require(await cancelled.fires(safetyNet: .seconds(5)), "collection was never cancelled when the block ended")
     }
 
     @Test("A sentinel proves no other value arrived before it")
